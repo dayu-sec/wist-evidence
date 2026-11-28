@@ -1,5 +1,34 @@
 # CHANGELOG
 
+## 0.4.0 · 2026-11-28
+
+### 新增（主机流记录的落点：`POST /internal/flows` + `flow_window`）
+
+主机流记录（`wist.host_flow/v1`）**不走** `/internal/evidence`：那条路径是「一份产物一个对象
++ 索引行」，而流是每主机每 60s 每五元组一条（百万级/天），按对象存会造出百万个小对象。
+设计要求见 `wist-design/doc/design/center/agent-flow-storage.md`。
+
+- `migrations/0003_flow_window.sql`：`flow_window` 按 `window_start` **天分区**，
+  唯一键 = 记录规范 §7 的 11 段业务键 + `tenant_id`（`icmp_*` 用 `''` 占位以参与唯一约束）；
+  三条查询索引（主机 / 源地址 / 目的地址 × 时间）。
+- `POST /internal/flows`（写端口）：数据面原生形状
+  `[{"cust_id": "c-001", "body": "{…HostFlowRecord…}"}]` —— `cust_id` 来自 OML 的
+  `read(tenant_id)`（租户绑定），`body` 是契约对象的 **JSON 文本**（数据面不拆字段）；
+  手工补投直接给对象也接受。
+- 校验：未登记客户 → `flow_customer_unregistered`（部署错，优先于逐条校验）；
+  `body` / `record_schema` / 窗口自洽 / 协议方向闭集 → `flow_record_invalid` + 逐条原因。
+  **整批拒**，不写一半。上限 4 MiB / 4096 条（超过就 400，不截断）。
+- 幂等：`on conflict (11 段键 + tenant) do update` —— 记录是**窗口聚合值**，重发覆盖、
+  不累加；分区由写入端按需创建（并发撞 `42P07` 视为成功）。
+- `/healthz` 的 cell 清单新增 `flows` 字段（`postgres` / `memory`）：现场一眼看出
+  "是不是只落了内存"。
+- `FlowStore` 与索引层**共用同一个客户库连接池**（不额外占 `max_connections`）。
+
+### 兼容
+
+- 旧版本只读 `evidence_artifact`：新表是加性的，老数据与老接口行为不变；
+- 未接 `/internal/flows` 的站点不需要任何动作（不调就不写）。
+
 ## 0.3.3 · 2026-11-15
 
 - **自检探针不再算进看板与列表**（现场症状：概览页「累计 986 条」，证据页却是「没有匹配的证据」）：
