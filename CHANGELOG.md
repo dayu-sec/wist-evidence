@@ -1,5 +1,37 @@
 # CHANGELOG
 
+## 0.5.0 · 2026-11-28
+
+### 新增（主机流记录的只读查询：`GET /internal/flows` + `GET /internal/flows/peers`）
+
+写在写端口（0.4.0 的 `POST /internal/flows`），读在**读面**——两张监听不共用端口，
+写端点不必为浏览器开一个“没有证书”的口子。设计要求见
+`wist-design/doc/design/center/agent-flow-storage.md` §7。
+
+- `GET /internal/flows?host_id=&since=&until=&peer=&direction=&protocol=&limit=&cursor=`：
+  时间倒序的窗口行（`host_id / host_name / direction / protocol / 源宿地址与端口 /
+  window_start / window_seconds / packets / bytes / truncated / partial_reason`）。
+  缺省最近 1 小时，最长 31 天（超了 400，**不截断**）；默认 `limit=500`、最大 5000；
+  `cursor` 是不透明串（P0 = 十进制 offset，与证据列表同口径）。
+- `GET /internal/flows/peers?addr=&since=&until=&limit=`：谁连过这个地址 ——
+  对端是源（`srcaddr`）算**入站**、是宿（`dstaddr`）算**出站**，按主机汇总条数与字节，
+  按字节总和倒序。
+- 行里带 `host_name` / `ifname` / `icmp_type` / `icmp_code` / `partial`：
+  唯一键含 `ifname`（同一五元组在两块网卡上是两行，不回就解释不了重复行），
+  ICMP / ICMPv6 没有端口（`srcport` / `dstport` 固定 `"0"`，type/code 单独给），
+  `partial` 与 `partial_reason` 一起回（只有 reason 时“有没有不完整”看不出来）。
+- 读面纪律与证据读完全一致：租户必须在调用方集合里（越界 404），未登记客户回空结果；
+  筛选全部是可空绑定参数（静态语句），`peer` / `addr` 必须是合法 IP（否则 400 ——
+  不把明显写错的输入变成空结果）。
+- `FlowStore` 增加 `query` / `peers`（PG + 内存两套实现）。内存实现从「只记业务键」
+  改成保留行，契约测试才能在没有 PG 时也验查询。
+- PG 读路径补真机契约（`pg_flow_store.rs`）：跨分区 `order by`、可选筛选绑定、
+  `count(*) filter` 与 `coalesce(sum(...))::bigint` 的解码。
+- 读面的 scope 与证据读对齐：流量元数据要宽读权限（`evidence:read` / `evidence:admin`），
+  按类型细分的 scope（`evidence:read:investigation_report`）不隐含流量可见性 → 404。
+- `migrations/0004_flow_window_tenant_time.sql`：补 `(tenant_id, window_start desc)` 索引 ——
+  不带 `host_id` 的时间窗查询只有分区裁剪可用，0003 的三条索引都以地址 / 主机开头，用不上。
+
 ## 0.4.0 · 2026-11-28
 
 ### 新增（主机流记录的落点：`POST /internal/flows` + `flow_window`）
