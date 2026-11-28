@@ -45,9 +45,12 @@
 
 ```text
 POST /internal/flows
-{ "cust_id": "c-001", "records": [ { …HostFlowRecord… } ] }
+[ { "cust_id": "c-001", "body": "{\"record_schema\":\"wist.host_flow/v1\",…}" } ]
 → 200 { "accepted": 2, "partitions": 0 }
 ```
+
+`cust_id` 来自 OML 的 `read(tenant_id)`（租户由网关写进数据面 `.env`）；
+`body` 是契约对象的 **JSON 文本**（数据面不拆字段），直接给对象也接受。
 
 - 表：`flow_window`，按 `window_start` **天分区**，分区由写入端按需创建（`flow_window_pYYYYMMDD`）；
 - 幂等：唯一键 = 11 段业务键 + `tenant_id`，`on conflict do update`（**覆盖**，不累加）；

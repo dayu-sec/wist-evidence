@@ -79,7 +79,11 @@ fn record(start: i64, dst_port: &str) -> Value {
 }
 
 async fn post_flows(app: &Router, cust_id: &str, records: Vec<Value>) -> (StatusCode, Value) {
-    let body = json!({ "cust_id": cust_id, "records": records }).to_string();
+    let items: Vec<Value> = records
+        .into_iter()
+        .map(|record| json!({ "cust_id": cust_id, "body": record.to_string() }))
+        .collect();
+    let body = serde_json::to_string(&items).expect("body");
     let request = Request::builder()
         .method("POST")
         .uri("/internal/flows")
