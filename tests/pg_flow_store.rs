@@ -110,3 +110,88 @@ async fn partitions_are_created_on_demand_and_resends_overwrite() {
         .await
         .expect("other tenant");
 }
+
+/// 读路径的真机契约：`order by` 跨分区、可选筛选绑定、peers 的 `filter (...)` 聚合。
+///
+/// 这三件在内存实现里验不到：分区裁剪、`count(*) filter` 的结果类型（`bigint`
+/// vs `numeric`）、以及 `coalesce(sum(...), 0)::bigint` 的解码，只有 PG 能回答。
+#[tokio::test]
+#[ignore = "需要真 PG：设置 EVIDENCE_TEST_PG_URL"]
+async fn queries_and_peer_rollups_work_across_partitions() {
+    let Some(url) = database_url() else {
+        eprintln!("skip: EVIDENCE_TEST_PG_URL not set");
+        return;
+    };
+
+    let index = wist_evidence::infra::PgIndex::connect(&url)
+        .await
+        .expect("connect");
+    index.migrate().await.expect("migrate");
+    let store = PgFlowStore::from_pool(index.pool().clone());
+
+    const TENANT: &str = "c-query";
+    let mut early = record(1_789_470_120, "443"); // 2026-09-15T11:02:00Z
+    early.host_id = "host-a".to_string();
+    let mut late = record(1_789_470_180, "443"); // 同一主机、下一个窗口
+    late.host_id = "host-a".to_string();
+    let mut inbound = record(1_789_470_240, "8443");
+    inbound.host_id = "host-b".to_string();
+    inbound.direction = "in".to_string();
+    inbound.srcaddr = "1.1.1.1".to_string();
+    inbound.srcport = "443".to_string();
+    inbound.dstaddr = "10.118.0.25".to_string();
+    inbound.dstport = "8443".to_string();
+    store
+        .insert_batch(TENANT, &[early, late, inbound])
+        .await
+        .expect("seed");
+
+    let since = chrono::DateTime::from_timestamp(1_789_470_000, 0).expect("since");
+    let until = chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until");
+    let all = wist_evidence::domain::FlowQuery {
+        host_id: None,
+        peer: None,
+        direction: None,
+        protocol: None,
+        since,
+        until,
+    };
+    let rows = store.query(TENANT, &all, 10, None).await.expect("query");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].host_id, "host-b", "按窗口起点倒序");
+    assert_eq!(rows[0].window_start.timestamp(), 1_789_470_240);
+
+    // 可选筛选：`host_id` + `direction`，同一条静态语句里的两个 null 守卫。
+    let host_only = wist_evidence::domain::FlowQuery {
+        host_id: Some("host-a".to_string()),
+        direction: Some("out".to_string()),
+        ..all.clone()
+    };
+    let rows = store
+        .query(TENANT, &host_only, 10, None)
+        .await
+        .expect("host");
+    assert_eq!(rows.len(), 2);
+
+    // 翻页：offset 走 cursor（与索引列表同口径）。
+    let page = store.query(TENANT, &all, 2, None).await.expect("p1");
+    assert_eq!(page.len(), 2);
+    let page2 = store.query(TENANT, &all, 2, Some("2")).await.expect("p2");
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].host_id, "host-a");
+    assert_eq!(page2[0].window_start.timestamp(), 1_789_470_120);
+
+    // peers：1.1.1.1 对 host-a 是宿（出站两条）、对 host-b 是源（入站一条）。
+    let hosts = store
+        .peers(TENANT, "1.1.1.1", since, until, 10)
+        .await
+        .expect("peers");
+    assert_eq!(hosts.len(), 2);
+    assert_eq!(hosts[0].host_id, "host-a", "按字节总和倒序");
+    assert_eq!(hosts[0].flows_out, 2);
+    assert!(hosts[0].bytes_out > 0);
+    assert_eq!(hosts[0].flows_in, 0);
+    assert_eq!(hosts[1].host_id, "host-b");
+    assert_eq!(hosts[1].flows_in, 1);
+    assert_eq!(hosts[1].flows_out, 0);
+}

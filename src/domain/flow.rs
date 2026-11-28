@@ -10,10 +10,18 @@
 //! - **重新做不变量检查**：不信任"上游已经查过"，因为这条链路有两个调用方
 //!   （网关转发、现场 curl 补投），校验只有一份才算稳。
 
-use serde::Deserialize;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 /// v1 记录版本。改字段语义要升它（与契约 crate 同值）。
 pub const RECORD_SCHEMA_V1: &str = "wist.host_flow/v1";
+
+/// 查询默认返回条数。
+pub const DEFAULT_QUERY_LIMIT: usize = 500;
+/// 查询最多返回条数（再大就让调用方按时间窗切）。
+pub const MAX_QUERY_LIMIT: usize = 5000;
+/// 一次查询允许的最长时间范围：31 天（与设计稿 §7 一致）。
+pub const MAX_QUERY_RANGE_SECONDS: i64 = 31 * 24 * 3600;
 
 /// 一次写入最多接受多少条记录。与 agentd 的单拍上限（4096）一致：
 /// 超过这个数说明调用方没按批切，直接拒（**不截断** —— 静默截断是最坏的失败形状）。
@@ -113,6 +121,92 @@ impl FlowRecordIn {
             self.start
         )
     }
+
+    /// 读侧的一行（形状与写侧一致，只是不带 `end` 之类的派生字段）。
+    pub(crate) fn to_row(&self) -> FlowRow {
+        FlowRow {
+            host_id: self.host_id.clone(),
+            host_name: self.host_name.clone(),
+            // 唯一键含 `ifname`：同一五元组在两块网卡上就是两行，读侧必须能解释它们。
+            ifname: self.ifname.clone(),
+            direction: self.direction.clone(),
+            protocol: self.protocol.clone(),
+            srcaddr: self.srcaddr.clone(),
+            srcport: self.srcport.clone(),
+            dstaddr: self.dstaddr.clone(),
+            dstport: self.dstport.clone(),
+            icmp_type: self.icmp_type.clone(),
+            icmp_code: self.icmp_code.clone(),
+            window_start: DateTime::<Utc>::from_timestamp(self.start, 0)
+                .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch")),
+            window_seconds: i32::try_from(self.window_seconds).unwrap_or(60),
+            // `u64 → i64` 用饱和转换：单窗口不可能到这个量级，但 `as` 溢出会静默变成负数。
+            packets: i64::try_from(self.packets).unwrap_or(i64::MAX),
+            bytes: i64::try_from(self.bytes).unwrap_or(i64::MAX),
+            truncated: self.truncated,
+            partial: self.partial.unwrap_or(false),
+            partial_reason: self.partial_reason.clone(),
+        }
+    }
+}
+
+/// 读侧的筛选条件。时间范围必填（由接口层按默认值/上限夹好）。
+#[derive(Debug, Clone)]
+pub struct FlowQuery {
+    pub host_id: Option<String>,
+    /// 对端地址：`srcaddr` 或 `dstaddr` 命中都算（「谁连过它」的前置筛选）。
+    pub peer: Option<String>,
+    pub direction: Option<String>,
+    pub protocol: Option<String>,
+    pub since: DateTime<Utc>,
+    /// 半开区间上界（`window_start < until`）。
+    pub until: DateTime<Utc>,
+}
+
+/// 查询返回的一行窗口记录。
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowRow {
+    pub host_id: String,
+    pub host_name: Option<String>,
+    /// 观测到这条流的网卡（唯一键的一部分：同一五元组在两块网卡上是两行）。
+    pub ifname: String,
+    pub direction: String,
+    pub protocol: String,
+    pub srcaddr: String,
+    /// ICMP / ICMPv6 没有端口，采集侧固定写 `"0"`（与云侧口径一致）—— 展示端要当
+    /// 「没有端口」处理，不能当真的 0 号端口。
+    pub srcport: String,
+    pub dstaddr: String,
+    pub dstport: String,
+    /// 仅 ICMP / ICMPv6：type / code（其它协议为 `null`）。
+    pub icmp_type: Option<String>,
+    pub icmp_code: Option<String>,
+    pub window_start: DateTime<Utc>,
+    pub window_seconds: i32,
+    pub packets: i64,
+    pub bytes: i64,
+    /// 本窗口发生过聚合表上限淘汰（`packets` / `bytes` 偏低）。
+    pub truncated: bool,
+    /// 本窗口只覆盖了一部分（进程启动 / 读表竞态）；`partial_reason` 说原因。
+    pub partial: bool,
+    pub partial_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowPage {
+    pub rows: Vec<FlowRow>,
+    pub next_cursor: Option<String>,
+}
+
+/// 「谁连过这个地址」的聚合行：出站看 `srcaddr`、入站看 `dstaddr`，按主机汇总。
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowPeerRow {
+    pub host_id: String,
+    pub host_name: Option<String>,
+    pub flows_in: i64,
+    pub bytes_in: i64,
+    pub flows_out: i64,
+    pub bytes_out: i64,
 }
 
 #[cfg(test)]

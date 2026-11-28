@@ -162,7 +162,7 @@ pub async fn stats(
     .into_response()
 }
 
-fn bad_request(code: &str, message: &str) -> Response {
+pub(super) fn bad_request(code: &str, message: &str) -> Response {
     (
         StatusCode::BAD_REQUEST,
         Json(serde_json::json!({
@@ -248,7 +248,10 @@ pub async fn content(
 ///
 /// 配了 `[read] service_token` 时先校 token：身份头是**调用方自述**的，
 /// 不先校“谁可以调读口”，等于把租户边界交给请求方自己声明。
-fn principal_from_headers(state: &ReadState, headers: &HeaderMap) -> Option<ReadPrincipal> {
+pub(super) fn principal_from_headers(
+    state: &ReadState,
+    headers: &HeaderMap,
+) -> Option<ReadPrincipal> {
     if let Some(expected) = state.service_token.as_deref() {
         let provided = header_value(headers, "x-evidence-service-token")?;
         if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
@@ -299,7 +302,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-fn unauthorized() -> Response {
+pub(super) fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         Json(serde_json::json!({

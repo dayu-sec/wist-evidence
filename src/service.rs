@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use crate::domain::Artifact;
 use crate::domain::artifact::{Durability, new_artifact_id, object_key};
+use crate::domain::flow::{FlowPage, FlowPeerRow, FlowQuery};
 use crate::domain::kind::{Kind, RetentionClass, Sensitivity, Verdict};
 use crate::infra::{Backends, IndexError, ListFilter, ObjectMeta, StoreError};
 
@@ -94,6 +95,16 @@ impl ReadPrincipal {
                 || scope == "evidence:admin"
                 || scope == &format!("evidence:read:{}", kind.as_str())
         })
+    }
+
+    /// 流量元数据不是一种 `Kind`：只给**宽读权限**（`evidence:read` / `evidence:admin`）。
+    ///
+    /// 按类型细分的 scope（`evidence:read:investigation_report`）不隐含流量可见性 ——
+    /// 对端 IP / 端口的画像比单类证据更敏感，不能靠一个类型级 scope 顺手拿到。
+    pub fn can_read_flows(&self) -> bool {
+        self.scopes
+            .iter()
+            .any(|scope| scope == "evidence:read" || scope == "evidence:admin")
     }
 }
 
@@ -527,6 +538,84 @@ impl EvidenceService {
         backend
             .index
             .stats(tenant_id, Utc::now() - window, Some(PROBE_SUBJECT))
+            .await
+            .map_err(|err| ReadError::Backend(err.to_string()))
+    }
+
+    /// 主机流记录的时间倒序查询（`GET /internal/flows`）。
+    ///
+    /// 租户闸与证据读完全一致：不在调用方集合里 → 404；未登记客户 → 空页（不泄露存在性）。
+    /// `cursor` 与证据列表同一口径（十进制 offset 的不透明串）。
+    pub async fn list_flows(
+        &self,
+        principal: &ReadPrincipal,
+        tenant_id: &str,
+        filter: &FlowQuery,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<FlowPage, ReadError> {
+        if !principal.can_read_flows() {
+            return Err(ReadError::NotFound);
+        }
+        if !principal
+            .tenant_ids
+            .iter()
+            .any(|tenant| tenant == tenant_id)
+        {
+            return Err(ReadError::NotFound);
+        }
+        let limit = limit.clamp(1, crate::domain::MAX_QUERY_LIMIT);
+        let Some(store) = self.backends.flows_for(tenant_id) else {
+            return Ok(FlowPage {
+                rows: Vec::new(),
+                next_cursor: None,
+            });
+        };
+        // 多取一条判「还有没有下一页」，与索引列表同一口径。
+        let mut rows = store
+            .query(tenant_id, filter, limit + 1, cursor)
+            .await
+            .map_err(|err| ReadError::Backend(err.to_string()))?;
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
+        let offset: usize = cursor.and_then(|raw| raw.parse().ok()).unwrap_or(0);
+        Ok(FlowPage {
+            rows,
+            next_cursor: has_more.then(|| (offset + limit).to_string()),
+        })
+    }
+
+    /// 「谁连过 `addr`」：入站看 `dstaddr`、出站看 `srcaddr`，按主机汇总。
+    pub async fn flow_peers(
+        &self,
+        principal: &ReadPrincipal,
+        tenant_id: &str,
+        addr: &str,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<FlowPeerRow>, ReadError> {
+        if !principal.can_read_flows() {
+            return Err(ReadError::NotFound);
+        }
+        if !principal
+            .tenant_ids
+            .iter()
+            .any(|tenant| tenant == tenant_id)
+        {
+            return Err(ReadError::NotFound);
+        }
+        let Some(store) = self.backends.flows_for(tenant_id) else {
+            return Ok(Vec::new());
+        };
+        store
+            .peers(
+                tenant_id,
+                addr,
+                since,
+                until,
+                limit.clamp(1, MAX_LIST_LIMIT),
+            )
             .await
             .map_err(|err| ReadError::Backend(err.to_string()))
     }

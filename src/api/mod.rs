@@ -7,6 +7,7 @@
 //! 两张面**不能共用端口**：混在一起就必须让写端点容忍一段"没有证书"的流量，
 //! 而那正是最容易被放大的授权漏洞。
 
+pub mod flow_read;
 pub mod flows;
 pub mod read;
 pub mod sink;
@@ -63,6 +64,10 @@ pub fn read_router(state: ReadState) -> Router {
     Router::new()
         .route("/healthz", get(read_healthz))
         .route("/internal/evidence", get(read::list_evidence))
+        // 主机流记录：只读查询（写在写面 `/internal/flows`，两张面不共用端口）。
+        .route("/internal/flows", get(flow_read::list_flows))
+        // 「谁连过这个地址」：入站看 dstaddr、出站看 srcaddr，按主机汇总。
+        .route("/internal/flows/peers", get(flow_read::peers))
         // 看板：窗口内落库条数（静态段优先于下面的 `{key}`，不会撞车）。
         .route("/internal/evidence/stats", get(read::stats))
         // `{key}` 可以是证据 id（`art_…`）或调查命令 id（`cmd_id`）：

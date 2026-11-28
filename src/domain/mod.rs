@@ -3,5 +3,8 @@ pub mod flow;
 pub mod kind;
 
 pub use artifact::{Artifact, ArtifactState, Durability};
-pub use flow::{FlowRecordIn, MAX_RECORDS_PER_WRITE, RECORD_SCHEMA_V1};
+pub use flow::{
+    DEFAULT_QUERY_LIMIT, FlowPage, FlowPeerRow, FlowQuery, FlowRecordIn, FlowRow, MAX_QUERY_LIMIT,
+    MAX_QUERY_RANGE_SECONDS, MAX_RECORDS_PER_WRITE, RECORD_SCHEMA_V1,
+};
 pub use kind::{Kind, RetentionClass, Sensitivity, Verdict};

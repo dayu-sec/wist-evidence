@@ -9,12 +9,13 @@
 //! 3. **失败只有一种**：后端错。字段级的错在 [`FlowRecordIn::validate`] 就挡住了，
 //!    到这里再报"某条不合法"说明校验漏了一步，按后端错处理更诚实。
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 
-use crate::domain::flow::FlowRecordIn;
+use crate::domain::flow::{FlowPeerRow, FlowQuery, FlowRecordIn, FlowRow};
 
 #[derive(Debug)]
 pub enum FlowError {
@@ -49,17 +50,36 @@ pub trait FlowStore: Send + Sync {
         tenant_id: &str,
         records: &[FlowRecordIn],
     ) -> Result<FlowWriteOutcome, FlowError>;
+
+    /// 时间倒序查询（`cursor` 是**不透明**字符串，P0 实现成十进制 offset）。
+    async fn query(
+        &self,
+        tenant_id: &str,
+        filter: &FlowQuery,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Vec<FlowRow>, FlowError>;
+
+    /// 「谁连过 `addr`」：入站看 `dstaddr`、出站看 `srcaddr`，按主机汇总。
+    async fn peers(
+        &self,
+        tenant_id: &str,
+        addr: &str,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<FlowPeerRow>, FlowError>;
 }
 
 // ── 内存实现（测试 / 未编 pg 的部署） ─────────────────────────────────────────
 
-/// 内存实现：只保留**业务键集合**用于去重，行数就是"不同窗口"的数量。
+/// 内存实现：按业务键去重/覆盖，并把行留着供查询合约测试用。
 ///
-/// 它存在的意义是让契约测试（幂等、上限、校验）在没有 PG 时也能跑；
+/// 它存在的意义是让契约测试（幂等、上限、校验、查询）在没有 PG 时也能跑；
 /// 它**不是**一个可用的存储后端（重启即失，`/healthz` 会照实报 `memory`）。
 #[derive(Debug, Default)]
 pub struct MemoryFlowStore {
-    keys: Mutex<HashSet<String>>,
+    rows: Mutex<BTreeMap<String, FlowRecordIn>>,
 }
 
 impl MemoryFlowStore {
@@ -96,10 +116,11 @@ impl FlowStore for MemoryFlowStore {
         tenant_id: &str,
         records: &[FlowRecordIn],
     ) -> Result<FlowWriteOutcome, FlowError> {
-        let mut keys = self.keys.lock().expect("flow store poisoned");
+        let mut rows = self.rows.lock().expect("flow store poisoned");
         let mut accepted = 0;
         for record in records {
-            if keys.insert(Self::key(tenant_id, record)) {
+            let key = Self::key(tenant_id, record);
+            if rows.insert(key, record.clone()).is_none() {
                 accepted += 1;
             }
         }
@@ -107,6 +128,122 @@ impl FlowStore for MemoryFlowStore {
             accepted,
             partitions: 0,
         })
+    }
+
+    async fn query(
+        &self,
+        tenant_id: &str,
+        filter: &FlowQuery,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Vec<FlowRow>, FlowError> {
+        let offset: usize = cursor.and_then(|raw| raw.parse().ok()).unwrap_or(0);
+        let prefix = format!("{tenant_id}|");
+        let rows = self.rows.lock().expect("flow store poisoned");
+        let mut matched: Vec<&FlowRecordIn> = rows
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, record)| record)
+            .filter(|record| record.start >= filter.since.timestamp())
+            .filter(|record| record.start < filter.until.timestamp())
+            .filter(|record| {
+                filter
+                    .host_id
+                    .as_deref()
+                    .is_none_or(|host| record.host_id == host)
+            })
+            .filter(|record| {
+                filter
+                    .direction
+                    .as_deref()
+                    .is_none_or(|direction| record.direction == direction)
+            })
+            .filter(|record| {
+                filter
+                    .protocol
+                    .as_deref()
+                    .is_none_or(|protocol| record.protocol == protocol)
+            })
+            .filter(|record| {
+                filter
+                    .peer
+                    .as_deref()
+                    .is_none_or(|peer| record.srcaddr == peer || record.dstaddr == peer)
+            })
+            .collect();
+        matched.sort_by(|left, right| {
+            right
+                .start
+                .cmp(&left.start)
+                .then_with(|| left.host_id.cmp(&right.host_id))
+                .then_with(|| left.direction.cmp(&right.direction))
+                .then_with(|| left.protocol.cmp(&right.protocol))
+                .then_with(|| left.srcaddr.cmp(&right.srcaddr))
+                .then_with(|| left.dstaddr.cmp(&right.dstaddr))
+                .then_with(|| left.srcport.cmp(&right.srcport))
+        });
+        Ok(matched
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|record| record.to_row())
+            .collect())
+    }
+
+    async fn peers(
+        &self,
+        tenant_id: &str,
+        addr: &str,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<FlowPeerRow>, FlowError> {
+        let prefix = format!("{tenant_id}|");
+        let rows = self.rows.lock().expect("flow store poisoned");
+        let mut by_host: BTreeMap<String, FlowPeerRow> = BTreeMap::new();
+        for record in rows
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, record)| record)
+        {
+            if record.start < since.timestamp() || record.start >= until.timestamp() {
+                continue;
+            }
+            let inbound = record.srcaddr == addr;
+            let outbound = record.dstaddr == addr;
+            if !inbound && !outbound {
+                continue;
+            }
+            let row = by_host
+                .entry(record.host_id.clone())
+                .or_insert_with(|| FlowPeerRow {
+                    host_id: record.host_id.clone(),
+                    host_name: record.host_name.clone(),
+                    flows_in: 0,
+                    bytes_in: 0,
+                    flows_out: 0,
+                    bytes_out: 0,
+                });
+            // 与 PG 的 `max(host_name)` 同口径：取字典序最大的非空值
+            // （`Option` 的 `Ord` 里 `None < Some(_)`，正好等价）。
+            row.host_name = std::cmp::max(row.host_name.take(), record.host_name.clone());
+            if inbound {
+                row.flows_in += 1;
+                row.bytes_in += record.bytes as i64;
+            }
+            if outbound {
+                row.flows_out += 1;
+                row.bytes_out += record.bytes as i64;
+            }
+        }
+        let mut rows: Vec<FlowPeerRow> = by_host.into_values().collect();
+        rows.sort_by(|left, right| {
+            (right.bytes_in + right.bytes_out)
+                .cmp(&(left.bytes_in + left.bytes_out))
+                .then_with(|| left.host_id.cmp(&right.host_id))
+        });
+        rows.truncate(limit);
+        Ok(rows)
     }
 }
 
@@ -124,7 +261,7 @@ mod pg {
     use sqlx::types::Json;
     use sqlx::{PgPool, QueryBuilder};
 
-    use crate::domain::flow::FlowRecordIn;
+    use crate::domain::flow::{FlowPeerRow, FlowQuery, FlowRecordIn, FlowRow};
 
     use super::{FlowError, FlowStore, FlowWriteOutcome};
 
@@ -211,10 +348,165 @@ mod pg {
         }
     }
 
+    #[derive(Debug, sqlx::FromRow)]
+    struct FlowRowDb {
+        host_id: String,
+        host_name: Option<String>,
+        ifname: String,
+        direction: String,
+        protocol: String,
+        srcaddr: String,
+        srcport: String,
+        dstaddr: String,
+        dstport: String,
+        /// `icmp_type` / `icmp_code` 是 `not null default ''`：空串 = 不适用。
+        icmp_type: String,
+        icmp_code: String,
+        window_start: DateTime<Utc>,
+        window_seconds: i32,
+        packets: i64,
+        bytes: i64,
+        truncated: bool,
+        partial: bool,
+        partial_reason: Option<String>,
+    }
+
+    fn non_empty(value: String) -> Option<String> {
+        (!value.is_empty()).then_some(value)
+    }
+
+    impl From<FlowRowDb> for FlowRow {
+        fn from(row: FlowRowDb) -> Self {
+            Self {
+                host_id: row.host_id,
+                host_name: row.host_name,
+                ifname: row.ifname,
+                direction: row.direction,
+                protocol: row.protocol,
+                srcaddr: row.srcaddr,
+                srcport: row.srcport,
+                dstaddr: row.dstaddr,
+                dstport: row.dstport,
+                icmp_type: non_empty(row.icmp_type),
+                icmp_code: non_empty(row.icmp_code),
+                window_start: row.window_start,
+                window_seconds: row.window_seconds,
+                packets: row.packets,
+                bytes: row.bytes,
+                truncated: row.truncated,
+                partial: row.partial,
+                partial_reason: row.partial_reason,
+            }
+        }
+    }
+
+    #[derive(Debug, sqlx::FromRow)]
+    struct FlowPeerRowDb {
+        host_id: String,
+        host_name: Option<String>,
+        flows_in: i64,
+        bytes_in: i64,
+        flows_out: i64,
+        bytes_out: i64,
+    }
+
+    impl From<FlowPeerRowDb> for FlowPeerRow {
+        fn from(row: FlowPeerRowDb) -> Self {
+            Self {
+                host_id: row.host_id,
+                host_name: row.host_name,
+                flows_in: row.flows_in,
+                bytes_in: row.bytes_in,
+                flows_out: row.flows_out,
+                bytes_out: row.bytes_out,
+            }
+        }
+    }
+
     #[async_trait]
     impl FlowStore for PgFlowStore {
         fn kind(&self) -> &'static str {
             "postgres"
+        }
+
+        /// 时间倒序查询。可选筛选全部用 `$n is null or …` 的静态语句盖住
+        /// （sqlx 0.9 不接受拼出来的 SQL），分页用 offset —— 与索引层同一个口径。
+        async fn query(
+            &self,
+            tenant_id: &str,
+            filter: &FlowQuery,
+            limit: usize,
+            cursor: Option<&str>,
+        ) -> Result<Vec<FlowRow>, FlowError> {
+            let offset: i64 = cursor
+                .and_then(|raw| raw.parse().ok())
+                .unwrap_or(0_i64)
+                .max(0);
+            let rows = sqlx::query_as::<_, FlowRowDb>(
+                "select host_id, host_name, ifname, direction, protocol, srcaddr, srcport, \
+                 dstaddr, dstport, icmp_type, icmp_code, window_start, window_seconds, packets, \
+                 bytes, truncated, partial, partial_reason \
+                 from flow_window \
+                 where tenant_id = $1 \
+                   and window_start >= $2 and window_start < $3 \
+                   and ($4::text is null or host_id = $4) \
+                   and ($5::text is null or direction = $5) \
+                   and ($6::text is null or protocol = $6) \
+                   and ($7::text is null or srcaddr = $7 or dstaddr = $7) \
+                 order by window_start desc, host_id, direction, protocol, \
+                          srcaddr, srcport, dstaddr, dstport \
+                 limit $8 offset $9",
+            )
+            .bind(tenant_id)
+            .bind(filter.since)
+            .bind(filter.until)
+            .bind(filter.host_id.as_deref())
+            .bind(filter.direction.as_deref())
+            .bind(filter.protocol.as_deref())
+            .bind(filter.peer.as_deref())
+            .bind(limit as i64)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| FlowError::Backend(format!("query flow_window: {err}")))?;
+            Ok(rows.into_iter().map(FlowRow::from).collect())
+        }
+
+        /// 「谁连过 `addr`」：入站看 `dstaddr`、出站看 `srcaddr`，按主机各算一遍。
+        async fn peers(
+            &self,
+            tenant_id: &str,
+            addr: &str,
+            since: DateTime<Utc>,
+            until: DateTime<Utc>,
+            limit: usize,
+        ) -> Result<Vec<FlowPeerRow>, FlowError> {
+            let rows = sqlx::query_as::<_, FlowPeerRowDb>(
+                "select host_id, \
+                        max(host_name) as host_name, \
+                        count(*) filter (where srcaddr = $4) as flows_in, \
+                        coalesce(sum(bytes) filter (where srcaddr = $4), 0)::bigint as bytes_in, \
+                        count(*) filter (where dstaddr = $4) as flows_out, \
+                        coalesce(sum(bytes) filter (where dstaddr = $4), 0)::bigint as bytes_out \
+                 from flow_window \
+                 where tenant_id = $1 \
+                   and window_start >= $2 and window_start < $3 \
+                   and (srcaddr = $4 or dstaddr = $4) \
+                 group by host_id \
+                 order by (coalesce(sum(bytes) filter (where srcaddr = $4), 0) \
+                           + coalesce(sum(bytes) filter (where dstaddr = $4), 0)) desc, \
+                          host_id \
+                 limit $5",
+            )
+            .bind(tenant_id)
+            .bind(since)
+            .bind(until)
+            .bind(addr)
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| FlowError::Backend(format!("query flow peers: {err}")))?;
+            Ok(rows.into_iter().map(FlowPeerRow::from).collect())
         }
 
         async fn insert_batch(

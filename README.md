@@ -12,6 +12,7 @@
 |---|---|
 | `POST /internal/evidence` sink 写入（单对象 / 数组、幂等） | ✅ |
 | `POST /internal/flows` 主机流记录批量写入（`flow_window` 天分区、`on conflict` 覆盖） | ✅ |
+| `GET /internal/flows` / `GET /internal/flows/peers` 主机流记录只读查询（租户闸 + 时间窗） | ✅ |
 | 索引写入（`(tenant, kind, subject, dedupe_key)` 唯一） | ✅ |
 | 对象写入（先对象后索引；7 个自描述元数据字段） | ✅ |
 | 对象存储：**本地目录** / **S3（COS / MinIO）** | ✅ |
@@ -56,6 +57,22 @@ POST /internal/flows
 - 幂等：唯一键 = 11 段业务键 + `tenant_id`，`on conflict do update`（**覆盖**，不累加）；
 - 限：单次 ≤ 4096 条 / body ≤ 4 MiB（超了就整批 400，**不截断**）；
 - 错误：字段不合法 / 客户未登记 / 批量超限 → 400 + `failures[]`；后端错 → 502（细节只进日志）。
+
+### 主机流记录：`GET /internal/flows`、`GET /internal/flows/peers`（读面）
+
+写在写端口，读在**读面**（两张监听不共用端口）。租户来自 `x-evidence-tenant`（BFF 算出来的，
+不接受浏览器传参），scope 要 `evidence:read` / `evidence:admin`（按类型细分的 scope 不够）。
+
+```text
+GET /internal/flows?host_id=&since=&until=&peer=&direction=&protocol=&limit=&cursor=
+GET /internal/flows/peers?addr=&since=&until=&limit=
+```
+
+- 时间：`since` / `until` 是 RFC3339，半开区间 `[since, until)`；缺省最近 1 小时，最长 31 天（超了 400）；
+- 分页：默认 `limit=500`、最大 5000，`cursor` 是上一页的 `next_cursor`（P0 = 十进制 offset）；
+- `peer` / `addr` 必须是合法 IP：**只校验不改写** —— 库里存的是采集侧写入的原始文本，
+  读侧改写写法（IPv6 大小写 / 前导零）会让等值比较无缘无故不命中；
+- `peers`：对端是源（`srcaddr`）算入站、是宿（`dstaddr`）算出站，按主机汇总条数与字节。
 
 设计见 `wist-design/doc/design/center/agent-flow-storage.md`。
 
