@@ -210,6 +210,88 @@ async fn host_direction_and_peer_filters_compose() {
     assert_eq!(body["rows"].as_array().unwrap().len(), 3);
 }
 
+/// `exclude` / `bytes_gt` 从查询串进来：解析、边界、可叠加。
+///
+/// 这条锁的是接口层 —— 线上曾经“前端参数发了但服务端不认识”就是这个位置。
+#[tokio::test]
+async fn exclude_and_bytes_gt_are_parsed_and_applied() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    let mut small = record(
+        1_789_470_120,
+        "host-a",
+        "out",
+        "10.118.0.14",
+        "1.1.1.1",
+        "50000",
+    );
+    small.bytes = 100;
+    let mut medium = record(
+        1_789_470_180,
+        "host-b",
+        "out",
+        "10.118.0.14",
+        "2.2.2.2",
+        "50000",
+    );
+    medium.bytes = 300;
+    let mut large = record(
+        1_789_470_240,
+        "host-c",
+        "in",
+        "1.1.1.1",
+        "10.118.0.25",
+        "443",
+    );
+    large.bytes = 2_000;
+    flows
+        .insert_batch(CUST, &[small, medium, large])
+        .await
+        .expect("seed");
+    let app = read_router(flows);
+
+    // 严格大于阈值：300 与 2000 留下，100 被滤掉。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows?{WINDOW}&bytes_gt=256"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 2, "{body}");
+
+    // 查询串里的空白不该变成 400。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows?{WINDOW}&bytes_gt=%20256"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 2, "{body}");
+
+    // 与 exclude 叠加：再去掉 2.2.2.2 那条。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows?{WINDOW}&bytes_gt=256&exclude=2.2.2.2"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{body}");
+    assert_eq!(rows[0]["host_id"], "host-c");
+
+    // 等于阈值不保留（严格大于）。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows?{WINDOW}&bytes_gt=300"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 1, "{body}");
+}
+
 #[tokio::test]
 async fn paging_uses_the_opaque_cursor() {
     let flows = Arc::new(MemoryFlowStore::new());
@@ -246,6 +328,11 @@ async fn a_bad_filter_is_a_400_not_an_empty_list() {
         format!("/internal/flows?{WINDOW}&direction=sideways"),
         format!("/internal/flows?{WINDOW}&protocol=47"),
         format!("/internal/flows?{WINDOW}&peer=not-an-ip"),
+        format!("/internal/flows?{WINDOW}&exclude=1.1.1"),
+        format!("/internal/flows?{WINDOW}&exclude=1.1.1.1,nope"),
+        format!("/internal/flows?{WINDOW}&bytes_gt=abc"),
+        format!("/internal/flows?{WINDOW}&bytes_gt=-1"),
+        format!("/internal/flows?{WINDOW}&bytes_gt=1.5"),
         "/internal/flows?since=2026-09-16T00:00:00Z&until=2026-09-15T00:00:00Z".to_string(),
         "/internal/flows?since=2025-01-01T00:00:00Z&until=2026-09-15T00:00:00Z".to_string(),
         "/internal/flows?since=yesterday".to_string(),
@@ -426,8 +513,87 @@ async fn memory_order_matches_the_documented_order() {
         protocol: None,
         since: chrono::DateTime::from_timestamp(1_789_470_000, 0).expect("since"),
         until: chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until"),
+        exclude: Vec::new(),
+        bytes_gt: None,
     };
     let page = store.query(CUST, &filter, 10, None).await.expect("query");
     assert_eq!(page[0].host_id, "host-a");
     assert_eq!(page[1].host_id, "host-b");
+}
+
+/// 排除地址：源或宿命中任一地址的行都不返回（空数组 = 不过滤）。
+#[tokio::test]
+async fn exclude_hides_rows_on_either_side() {
+    let store = MemoryFlowStore::new();
+    let rows = vec![
+        record(1_789_470_120, "host-a", "out", "10.0.0.1", "1.1.1.1", "6"),
+        record(1_789_470_120, "host-b", "in", "2.2.2.2", "10.0.0.9", "6"),
+    ];
+    store.insert_batch(CUST, &rows).await.expect("seed");
+
+    let excluded = FlowQuery {
+        host_id: None,
+        peer: None,
+        direction: None,
+        protocol: None,
+        since: chrono::DateTime::from_timestamp(1_789_470_000, 0).expect("since"),
+        until: chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until"),
+        exclude: vec!["1.1.1.1".to_string()],
+        bytes_gt: None,
+    };
+    let page = store.query(CUST, &excluded, 10, None).await.expect("query");
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].host_id, "host-b", "宿命中排除地址的行不返回");
+
+    let unmatched = FlowQuery {
+        exclude: vec!["9.9.9.9".to_string()],
+        ..excluded
+    };
+    let page = store
+        .query(CUST, &unmatched, 10, None)
+        .await
+        .expect("query");
+    assert_eq!(page.len(), 2, "没有命中的排除地址不影响结果");
+}
+
+/// 字节下限：只保留 `bytes` **严格大于**阈值的行（`None` = 不过滤）。
+#[tokio::test]
+async fn bytes_gt_drops_small_windows() {
+    let store = MemoryFlowStore::new();
+    let mut small = record(1_789_470_120, "host-a", "out", "10.0.0.1", "1.1.1.1", "6");
+    small.bytes = 100;
+    let mut big = record(1_789_470_120, "host-b", "out", "10.0.0.2", "2.2.2.2", "17");
+    big.bytes = 1_024;
+    store.insert_batch(CUST, &[small, big]).await.expect("seed");
+
+    let filter = FlowQuery {
+        host_id: None,
+        peer: None,
+        direction: None,
+        protocol: None,
+        since: chrono::DateTime::from_timestamp(1_789_470_000, 0).expect("since"),
+        until: chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until"),
+        exclude: Vec::new(),
+        bytes_gt: Some(256),
+    };
+    let page = store.query(CUST, &filter, 10, None).await.expect("query");
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].host_id, "host-b", "小流量窗口被滤掉");
+
+    let inclusive = FlowQuery {
+        bytes_gt: Some(1_023),
+        ..filter.clone()
+    };
+    let page = store
+        .query(CUST, &inclusive, 10, None)
+        .await
+        .expect("query");
+    assert_eq!(page.len(), 1, "阈值以下才滤，1024 字节的行保留");
+
+    let boundary = FlowQuery {
+        bytes_gt: Some(1_024),
+        ..filter
+    };
+    let page = store.query(CUST, &boundary, 10, None).await.expect("query");
+    assert!(page.is_empty(), "strictly greater：等于阈值不保留");
 }

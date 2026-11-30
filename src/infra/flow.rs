@@ -170,6 +170,13 @@ impl FlowStore for MemoryFlowStore {
                     .as_deref()
                     .is_none_or(|peer| record.srcaddr == peer || record.dstaddr == peer)
             })
+            .filter(|record| {
+                !filter
+                    .exclude
+                    .iter()
+                    .any(|addr| record.srcaddr == *addr || record.dstaddr == *addr)
+            })
+            .filter(|record| filter.bytes_gt.is_none_or(|minimum| record.bytes > minimum))
             .collect();
         matched.sort_by(|left, right| {
             right
@@ -453,6 +460,8 @@ mod pg {
                    and ($5::text is null or direction = $5) \
                    and ($6::text is null or protocol = $6) \
                    and ($7::text is null or srcaddr = $7 or dstaddr = $7) \
+                   and not (srcaddr = any($10::text[]) or dstaddr = any($10::text[])) \
+                   and ($11::bigint is null or bytes > $11) \
                  order by window_start desc, host_id, direction, protocol, \
                           srcaddr, srcport, dstaddr, dstport \
                  limit $8 offset $9",
@@ -466,6 +475,12 @@ mod pg {
             .bind(filter.peer.as_deref())
             .bind(limit as i64)
             .bind(offset)
+            .bind(filter.exclude.clone())
+            .bind(
+                filter
+                    .bytes_gt
+                    .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+            )
             .fetch_all(&self.pool)
             .await
             .map_err(|err| FlowError::Backend(format!("query flow_window: {err}")))?;

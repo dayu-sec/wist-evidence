@@ -42,6 +42,12 @@ pub struct FlowQueryParams {
     pub direction: Option<String>,
     #[serde(default)]
     pub protocol: Option<String>,
+    /// 逗号分隔的 IP：源或宿命中任一地址的行不返回（只看某一侧也不区分）。
+    #[serde(default)]
+    pub exclude: Option<String>,
+    /// 字节下限：只返回 `bytes` **严格大于**该值的行（非负整数）。
+    #[serde(default)]
+    pub bytes_gt: Option<String>,
     /// RFC3339；缺省 `until - 1h`。
     #[serde(default)]
     pub since: Option<String>,
@@ -113,6 +119,42 @@ pub async fn list_flows(
         }
         None => None,
     };
+    // 排除地址：逗号分隔、逐项校验，**不改写**（与 `peer` 同一条纪律）。
+    let mut exclude = Vec::new();
+    if let Some(raw) = params.exclude.filter(|value| !value.is_empty()) {
+        for item in raw.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if item.parse::<IpAddr>().is_err() {
+                return bad_request(
+                    "flow_query_invalid",
+                    "exclude must be comma-separated IP addresses",
+                );
+            }
+            exclude.push(item.to_string());
+        }
+    }
+    // 字节下限：非负整数，**严格大于**。`0` 等同不过滤（保留它，UI 不必特判）。
+    // 先 trim 再校验：查询串里的前导 / 尾随空白不该变成 400（与 `exclude` 逐项 trim 同口径）。
+    let bytes_gt = match params
+        .bytes_gt
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                return bad_request(
+                    "flow_query_invalid",
+                    "bytes_gt must be a non-negative integer",
+                );
+            }
+        },
+        None => None,
+    };
     let filter = FlowQuery {
         host_id: params.host_id.filter(|value| !value.is_empty()),
         peer,
@@ -120,6 +162,8 @@ pub async fn list_flows(
         protocol,
         since,
         until,
+        exclude,
+        bytes_gt,
     };
     match state
         .service

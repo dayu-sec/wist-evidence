@@ -161,6 +161,10 @@ pub struct FlowQuery {
     pub since: DateTime<Utc>,
     /// 半开区间上界（`window_start < until`）。
     pub until: DateTime<Utc>,
+    /// 排除地址：源或宿命中任一地址的行不返回（空 = 不过滤）。
+    pub exclude: Vec<String>,
+    /// 字节下限（**严格大于**）：滤掉小流量窗口（`None` = 不过滤）。
+    pub bytes_gt: Option<u64>,
 }
 
 /// 查询返回的一行窗口记录。

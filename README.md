@@ -64,7 +64,7 @@ POST /internal/flows
 不接受浏览器传参），scope 要 `evidence:read` / `evidence:admin`（按类型细分的 scope 不够）。
 
 ```text
-GET /internal/flows?host_id=&since=&until=&peer=&direction=&protocol=&limit=&cursor=
+GET /internal/flows?host_id=&since=&until=&peer=&direction=&protocol=&exclude=&bytes_gt=&limit=&cursor=
 GET /internal/flows/peers?addr=&since=&until=&limit=
 ```
 
@@ -72,6 +72,10 @@ GET /internal/flows/peers?addr=&since=&until=&limit=
 - 分页：默认 `limit=500`、最大 5000，`cursor` 是上一页的 `next_cursor`（P0 = 十进制 offset）；
 - `peer` / `addr` 必须是合法 IP：**只校验不改写** —— 库里存的是采集侧写入的原始文本，
   读侧改写写法（IPv6 大小写 / 前导零）会让等值比较无缘无故不命中；
+- `exclude` 是逗号分隔的 IP：源或宿命中任一地址的行不返回（与 `peer` 同一套校验），
+  用于「不看某个对端」；`peers` 没有这个参数；
+- `bytes_gt` 是字节下限（非负整数）：只返回 `bytes` **严格大于**该值的行，
+  用于滤掉小流量窗口；`peers` 同样没有这个参数；
 - `peers`：对端是源（`srcaddr`）算入站、是宿（`dstaddr`）算出站，按主机汇总条数与字节。
 
 设计见 `wist-design/doc/design/center/agent-flow-storage.md`。

@@ -132,6 +132,7 @@ async fn queries_and_peer_rollups_work_across_partitions() {
     const TENANT: &str = "c-query";
     let mut early = record(1_789_470_120, "443"); // 2026-09-15T11:02:00Z
     early.host_id = "host-a".to_string();
+    early.bytes = 100;
     let mut late = record(1_789_470_180, "443"); // 同一主机、下一个窗口
     late.host_id = "host-a".to_string();
     let mut inbound = record(1_789_470_240, "8443");
@@ -155,11 +156,47 @@ async fn queries_and_peer_rollups_work_across_partitions() {
         protocol: None,
         since,
         until,
+        exclude: Vec::new(),
+        bytes_gt: None,
     };
     let rows = store.query(TENANT, &all, 10, None).await.expect("query");
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].host_id, "host-b", "按窗口起点倒序");
     assert_eq!(rows[0].window_start.timestamp(), 1_789_470_240);
+
+    // 排除：源或宿命中任一地址的行不返回。
+    let exclude_dst = wist_evidence::domain::FlowQuery {
+        exclude: vec!["10.118.0.25".to_string()],
+        ..all.clone()
+    };
+    let rows = store
+        .query(TENANT, &exclude_dst, 10, None)
+        .await
+        .expect("query exclude dst");
+    assert_eq!(rows.len(), 2, "宿命中排除地址的行不返回");
+    assert!(rows.iter().all(|row| row.dstaddr != "10.118.0.25"));
+
+    let exclude_either = wist_evidence::domain::FlowQuery {
+        exclude: vec!["1.1.1.1".to_string()],
+        ..all.clone()
+    };
+    let rows = store
+        .query(TENANT, &exclude_either, 10, None)
+        .await
+        .expect("query exclude either side");
+    assert!(rows.is_empty(), "源或宿命中都排除");
+
+    // 字节下限：只留 `bytes > 阈值` 的行（early 是 100 字节）。
+    let bytes_gt = wist_evidence::domain::FlowQuery {
+        bytes_gt: Some(200),
+        ..all.clone()
+    };
+    let rows = store
+        .query(TENANT, &bytes_gt, 10, None)
+        .await
+        .expect("query bytes_gt");
+    assert_eq!(rows.len(), 2, "小流量窗口被滤掉");
+    assert!(rows.iter().all(|row| row.bytes > 200));
 
     // 可选筛选：`host_id` + `direction`，同一条静态语句里的两个 null 守卫。
     let host_only = wist_evidence::domain::FlowQuery {
