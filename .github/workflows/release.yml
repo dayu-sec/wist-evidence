@@ -85,7 +85,7 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       - name: Login to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -95,7 +95,7 @@ jobs:
       # 凭据在 TCR 控制台生成（访问凭证，需 push 权限），存 GitHub Secrets：
       # TCR_USERNAME / TCR_PASSWORD；仓库也要先在 TCR 控制台建好（namespace `cloud`）。
       - name: Login to TCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: dy-sec.tencentcloudcr.com
           username: ${{ secrets.TCR_USERNAME }}
