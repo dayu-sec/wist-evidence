@@ -154,6 +154,7 @@ pub async fn write_flows(
             Ok(outcome) => {
                 accepted += outcome.accepted;
                 partitions += outcome.partitions;
+                state.service.record_flow_ingest(cust_id, outcome.accepted);
             }
             Err(error) => {
                 // 细节（SQL / 连接串片段 / 表名）只进日志，不回给数据面。

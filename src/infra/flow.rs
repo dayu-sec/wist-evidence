@@ -39,6 +39,16 @@ pub struct FlowWriteOutcome {
     pub partitions: usize,
 }
 
+/// 看板用的存储基线：库里的行数 + 最后一次入库时间。
+///
+/// 只在每个租户的**第一次读**时算一次（`count(*)` 在百万级分区表上不便宜），
+/// 之后靠进程内计数器；流记录是窗口聚合值，重发是覆盖，所以行数增长慢于写入次数。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FlowStoreStats {
+    pub total: u64,
+    pub last_at_ms: Option<i64>,
+}
+
 #[async_trait]
 pub trait FlowStore: Send + Sync {
     /// 自述用（`/healthz` 的客户清单）：`postgres` / `memory`。
@@ -50,6 +60,9 @@ pub trait FlowStore: Send + Sync {
         tenant_id: &str,
         records: &[FlowRecordIn],
     ) -> Result<FlowWriteOutcome, FlowError>;
+
+    /// 库里的行数 + 最后一次入库时间（看板基线用，**只在进程首次读时调**）。
+    async fn stats(&self, tenant_id: &str) -> Result<FlowStoreStats, FlowError>;
 
     /// 时间倒序查询（`cursor` 是**不透明**字符串，P0 实现成十进制 offset）。
     async fn query(
@@ -127,6 +140,26 @@ impl FlowStore for MemoryFlowStore {
         Ok(FlowWriteOutcome {
             accepted,
             partitions: 0,
+        })
+    }
+
+    async fn stats(&self, tenant_id: &str) -> Result<FlowStoreStats, FlowError> {
+        // 内存后端没有 `ingested_at`，用记录里最新的窗口开始时间当「最后一次」：
+        // 它只用于测试 / 未编 pg 的部署，语义上够回答「有没有在进来」。
+        let prefix = format!("{tenant_id}|");
+        let rows = self.rows.lock().expect("flow store poisoned");
+        let mut total = 0u64;
+        let mut last_start: Option<i64> = None;
+        for (key, record) in rows.iter() {
+            if !key.starts_with(&prefix) {
+                continue;
+            }
+            total += 1;
+            last_start = Some(last_start.map_or(record.start, |at| at.max(record.start)));
+        }
+        Ok(FlowStoreStats {
+            total,
+            last_at_ms: last_start.map(|seconds| seconds * 1000),
         })
     }
 
@@ -270,7 +303,7 @@ mod pg {
 
     use crate::domain::flow::{FlowPeerRow, FlowQuery, FlowRecordIn, FlowRow};
 
-    use super::{FlowError, FlowStore, FlowWriteOutcome};
+    use super::{FlowError, FlowStore, FlowStoreStats, FlowWriteOutcome};
 
     #[derive(Debug)]
     pub struct PgFlowStore {
@@ -622,6 +655,22 @@ mod pg {
             Ok(FlowWriteOutcome {
                 accepted: records.len(),
                 partitions,
+            })
+        }
+
+        async fn stats(&self, tenant_id: &str) -> Result<FlowStoreStats, FlowError> {
+            // `count(*)` 走 `(tenant_id, window_start)` 分区索引；调用方保证只在
+            // 每个租户的第一次读时走到这里（之后都是进程内原子量）。
+            let (total, last_at): (i64, Option<DateTime<Utc>>) = sqlx::query_as(
+                "select count(*), max(ingested_at) from flow_window where tenant_id = $1",
+            )
+            .bind(tenant_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|err| FlowError::Backend(format!("stats flow_window: {err}")))?;
+            Ok(FlowStoreStats {
+                total: total.max(0) as u64,
+                last_at_ms: last_at.map(|at| at.timestamp_millis()),
             })
         }
     }

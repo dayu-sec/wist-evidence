@@ -68,6 +68,8 @@ pub fn read_router(state: ReadState) -> Router {
         .route("/internal/flows", get(flow_read::list_flows))
         // 「谁连过这个地址」：入站看 dstaddr、出站看 srcaddr，按主机汇总。
         .route("/internal/flows/peers", get(flow_read::peers))
+        // 看板：流记录的累计入库（静态段，不会和上面的查询撞车）。
+        .route("/internal/flows/stats", get(flow_read::stats))
         // 看板：窗口内落库条数（静态段优先于下面的 `{key}`，不会撞车）。
         .route("/internal/evidence/stats", get(read::stats))
         // `{key}` 可以是证据 id（`art_…`）或调查命令 id（`cmd_id`）：

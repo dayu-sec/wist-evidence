@@ -4,7 +4,7 @@ pub mod index;
 pub mod object_store;
 
 pub use backends::{Backend, Backends};
-pub use flow::{FlowError, FlowStore, FlowWriteOutcome, MemoryFlowStore};
+pub use flow::{FlowError, FlowStore, FlowStoreStats, FlowWriteOutcome, MemoryFlowStore};
 pub use index::{Index, IndexError, ListFilter, MemoryIndex};
 pub use object_store::{
     FileObjectStore, MemoryObjectStore, ObjectBackend, ObjectMeta, ObjectStore, StoreError,

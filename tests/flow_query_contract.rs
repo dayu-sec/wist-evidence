@@ -597,3 +597,25 @@ async fn bytes_gt_drops_small_windows() {
     let page = store.query(CUST, &boundary, 10, None).await.expect("query");
     assert!(page.is_empty(), "strictly greater：等于阈值不保留");
 }
+
+/// `/internal/flows/stats`：看板要的是「库里有多少 + 最后一次什么时候」。
+///
+/// 一次 `count(*)` 对齐基线后走进程内计数（见 `FlowStore::stats`）：这里验形状、
+/// 租户闸，以及「窗口计数不提供」这件事（`received` 恒 null，页面按这一路没有累计口径处理）。
+#[tokio::test]
+async fn flow_stats_reports_seeded_total_and_refuses_other_tenants() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    seed(&flows).await;
+    let app = read_router(flows);
+
+    let (status, body) = get(&app, "/internal/flows/stats", Some(CUST)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"].as_u64(), Some(4));
+    assert!(body["last_at_ms"].as_i64().is_some_and(|at| at > 0));
+    assert!(body["received"].is_null());
+    assert!(body["window_seconds"].is_null());
+
+    // 调用方身份里没有的租户：404，不泄露存在性。
+    let (status, _) = get(&app, "/internal/flows/stats?tenant=c-999", Some(CUST)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

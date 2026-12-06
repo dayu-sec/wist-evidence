@@ -260,6 +260,45 @@ fn parse_time(raw: Option<&str>) -> Result<Option<DateTime<Utc>>, String> {
     }
 }
 
+/// `GET /internal/flows/stats`：看板用的「流记录累计入库 + 最后一次写入」。
+///
+/// 与 `/internal/evidence/stats` 同一口径，但**不提供窗口计数**：`flow_window` 是窗口聚合表，
+/// 没有 O(1) 的窗口 count（重发是同键覆盖），所以 `window_seconds` / `received` 恒为 null。
+pub async fn stats(
+    State(state): State<ReadState>,
+    headers: HeaderMap,
+    Query(params): Query<FlowStatsParams>,
+) -> Response {
+    let principal = match principal_from_headers(&state, &headers) {
+        Some(principal) => principal,
+        None => return unauthorized(),
+    };
+    let Some(fallback_tenant) = principal.tenant_ids.first().cloned() else {
+        return unauthorized();
+    };
+    let tenant = params
+        .tenant
+        .filter(|value| !value.is_empty())
+        .unwrap_or(fallback_tenant);
+    match state.service.flow_ingest_totals(&principal, &tenant).await {
+        Ok(totals) => Json(serde_json::json!({
+            "window_seconds": serde_json::Value::Null,
+            "received": serde_json::Value::Null,
+            "total": totals.total,
+            "last_at_ms": totals.last_at_ms,
+        }))
+        .into_response(),
+        Err(error) => flow_read_error(error),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct FlowStatsParams {
+    /// 可选：显式指定租户；缺省用调用方身份里的第一个。
+    #[serde(default)]
+    pub tenant: Option<String>,
+}
+
 /// 流记录的读错误：租户越界是 404（与证据读同一口径），后端错 5xx 且细节只进日志。
 fn flow_read_error(error: ReadError) -> Response {
     match error {
