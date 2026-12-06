@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 0.6.1 · 2026-12-06
+
+### 新增（流记录的入库计数端点）
+
+- `GET /internal/flows/stats`：看板用的「流记录累计入库条数 + 最后一次写入时间」。
+  与 `/internal/evidence/stats` 同一口径，但**不提供窗口计数**：`flow_window` 是窗口聚合表、
+  重发是同键覆盖，没有 O(1) 的窗口 count，所以 `received` / `window_seconds` 恒为 null。
+- 计数是进程内的（O(1)，秒级轮询不扫表）；每个租户的**第一次读**用一次
+  `count(*)` + `max(ingested_at)` 对齐基线，之后写成功按实际行数累加。
+
 ## 0.6.0 · 2026-11-30
 
 ### 新增（主机流记录查询的两个筛选参数：`exclude` / `bytes_gt`）
