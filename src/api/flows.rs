@@ -1,4 +1,8 @@
-//! 写端点：主机流记录的窗口行（`POST /internal/flows`）。
+//! 写端点：主机流记录 / 网卡全流量记录的窗口行（`POST /internal/flows`）。
+//!
+//! 两种 `record_schema`，**字段集相同、口径不同**（见 `domain::flow::FlowPlane`）：
+//! `wist.host_flow/v1` → `internet`（一端是公网），`wist.nic_flow/v1` → `full`（不做地址过滤）。
+//! 同一张网卡可能两个面都被观测：两条记录 `bytes` 相同，但是**两行**，不得相加。
 //!
 //! 形状对齐**数据面能直接吐出来的东西**，与 `/internal/evidence` 同一套纪律：
 //!

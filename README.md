@@ -41,8 +41,25 @@
 
 ### 主机流记录：`POST /internal/flows`
 
-主机流记录（`wist.host_flow/v1`）**不走** `/internal/evidence`：那条路径是「一产物一对象」，
-而流是每主机每 60s 每五元组一条（百万级/天）。两者落在**同一个客户库**，但表不同：
+流记录**不走** `/internal/evidence`：那条路径是「一产物一对象」，
+而流是每主机每 60s 每五元组一条（百万级/天）。两者落在**同一个客户库**，但表不同。
+
+两种记录版本，**字段集相同、口径不同**：
+
+| `record_schema` | 观测面 | 口径 |
+|---|---|---|
+| `wist.host_flow/v1` | `internet` | 只留「一端是公网」 |
+| `wist.nic_flow/v1` | `full` | 不做地址过滤（东西向也算） |
+
+```text
+POST /internal/flows
+[ { "cust_id": "c-001", "body": "{\"record_schema\":\"wist.host_flow/v1\",…}" } ]
+→ 200 { "accepted": 2, "partitions": 0 }
+```
+
+同一张网卡可能同时被两个面观测：两条记录的 `bytes` / `packets` 逐字段相同，
+但它们是**两行**（幂等键含 `plane`），查询默认只回 `internet`，`plane=full|all` 才展开。
+**两个面不得相加**。
 
 ```text
 POST /internal/flows
@@ -54,7 +71,7 @@ POST /internal/flows
 `body` 是契约对象的 **JSON 文本**（数据面不拆字段），直接给对象也接受。
 
 - 表：`flow_window`，按 `window_start` **天分区**，分区由写入端按需创建（`flow_window_pYYYYMMDD`）；
-- 幂等：唯一键 = 11 段业务键 + `tenant_id`，`on conflict do update`（**覆盖**，不累加）；
+- 幂等：唯一键 = 11 段业务键 + `plane` + `tenant_id`，`on conflict do update`（**覆盖**，不累加）；
 - 限：单次 ≤ 4096 条 / body ≤ 4 MiB（超了就整批 400，**不截断**）；
 - 错误：字段不合法 / 客户未登记 / 批量超限 → 400 + `failures[]`；后端错 → 502（细节只进日志）。
 
@@ -64,8 +81,8 @@ POST /internal/flows
 不接受浏览器传参），scope 要 `evidence:read` / `evidence:admin`（按类型细分的 scope 不够）。
 
 ```text
-GET /internal/flows?host_id=&since=&until=&peer=&direction=&protocol=&exclude=&bytes_gt=&limit=&cursor=
-GET /internal/flows/peers?addr=&since=&until=&limit=
+GET /internal/flows?host_id=&since=&until=&peer=&direction=&protocol=&exclude=&bytes_gt=&plane=&limit=&cursor=
+GET /internal/flows/peers?addr=&plane=&since=&until=&limit=
 ```
 
 - 时间：`since` / `until` 是 RFC3339，半开区间 `[since, until)`；缺省最近 1 小时，最长 31 天（超了 400）；
@@ -76,6 +93,8 @@ GET /internal/flows/peers?addr=&since=&until=&limit=
   用于「不看某个对端」；`peers` 没有这个参数；
 - `bytes_gt` 是字节下限（非负整数）：只返回 `bytes` **严格大于**该值的行，
   用于滤掉小流量窗口；`peers` 同样没有这个参数；
+- `plane`：`internet`（**默认**，只回公网面）/ `full`（网卡全流量面）/ `all`（两个面都回，仅列表接口）；
+  `peers` 只接受 `internet` / `full` —— 两个面在同一个对端上会有逐字相同的窗口，混在一起就是把同一批字节算两遍；
 - `peers`：对端是源（`srcaddr`）算入站、是宿（`dstaddr`）算出站，按主机汇总条数与字节。
 
 设计见 `wist-design/doc/design/center/agent-flow-storage.md`。

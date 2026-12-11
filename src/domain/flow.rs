@@ -16,6 +16,51 @@ use serde::{Deserialize, Serialize};
 /// v1 记录版本。改字段语义要升它（与契约 crate 同值）。
 pub const RECORD_SCHEMA_V1: &str = "wist.host_flow/v1";
 
+/// 网卡全流量记录版本（`wist.nic_flow/v1`）。
+///
+/// 与 [`RECORD_SCHEMA_V1`] 是**两个闸门**，但字段集完全相同 —— 契约侧
+/// （`wist_contracts::nic_flow`）就是同一个结构体的别名，差别只有口径：
+/// 公网面只留「一端是公网」，全流量面不做地址过滤。
+pub const RECORD_SCHEMA_NIC_V1: &str = "wist.nic_flow/v1";
+
+/// 一条记录属于哪个观测面。**由 `record_schema` 决定**，不看 `ifname`：
+/// 同一张网卡可能同时被两个面观测（平台显式指定 + `HostFlow:auto` 选中同一张卡），
+/// 采到的 `bytes` / `packets` 逐字段相同，但它们是两行、两族指标，**不得相加**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowPlane {
+    /// 公网面（`wist.host_flow/v1`）：只留「一端是公网」。
+    Internet,
+    /// 全流量面（`wist.nic_flow/v1`）：不做地址过滤（东西向也算）。
+    Full,
+}
+
+impl FlowPlane {
+    pub const ALL: [FlowPlane; 2] = [Self::Internet, Self::Full];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Internet => "internet",
+            Self::Full => "full",
+        }
+    }
+
+    /// 由记录版本得平面；未知版本返回 `None`（就是 [`FlowRecordIn::validate`] 的那道闸门）。
+    pub fn from_schema(schema: &str) -> Option<Self> {
+        if schema == RECORD_SCHEMA_V1 {
+            Some(Self::Internet)
+        } else if schema == RECORD_SCHEMA_NIC_V1 {
+            Some(Self::Full)
+        } else {
+            None
+        }
+    }
+
+    /// 查询参数里的取值：`internet` / `full`。
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|plane| plane.as_str() == value)
+    }
+}
+
 /// 查询默认返回条数。
 pub const DEFAULT_QUERY_LIMIT: usize = 500;
 /// 查询最多返回条数（再大就让调用方按时间窗切）。
@@ -81,7 +126,8 @@ impl FlowRecordIn {
     /// 落库前的不变量检查。返回的是**稳定的错误码**（进响应体的 `failures[]`，
     /// 现场靠它区分"版本不对"与"字段写错"）。
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.record_schema != RECORD_SCHEMA_V1 {
+        // 两个面各一个闸门：**取值**决定平面，字段集不变。
+        if self.plane().is_none() {
             return Err("unsupported_record_schema");
         }
         if self.direction != "in" && self.direction != "out" {
@@ -122,9 +168,18 @@ impl FlowRecordIn {
         )
     }
 
+    /// 这条记录属于哪个观测面（由 `record_schema` 决定；未知版本返回 `None`）。
+    pub fn plane(&self) -> Option<FlowPlane> {
+        FlowPlane::from_schema(&self.record_schema)
+    }
+
     /// 读侧的一行（形状与写侧一致，只是不带 `end` 之类的派生字段）。
     pub(crate) fn to_row(&self) -> FlowRow {
         FlowRow {
+            plane: self
+                .plane()
+                .map_or("internet", FlowPlane::as_str)
+                .to_string(),
             host_id: self.host_id.clone(),
             host_name: self.host_name.clone(),
             // 唯一键含 `ifname`：同一五元组在两块网卡上就是两行，读侧必须能解释它们。
@@ -165,11 +220,16 @@ pub struct FlowQuery {
     pub exclude: Vec<String>,
     /// 字节下限（**严格大于**）：滤掉小流量窗口（`None` = 不过滤）。
     pub bytes_gt: Option<u64>,
+    /// 只看某个观测面。`None` = 不过滤（两个平面都返回）——
+    /// 接口层的默认值是 `internet`（保持历史口径），显式 `plane=all` 才会拿到 `None`。
+    pub plane: Option<FlowPlane>,
 }
 
 /// 查询返回的一行窗口记录。
 #[derive(Debug, Clone, Serialize)]
 pub struct FlowRow {
+    /// `internet` / `full` —— 与指标两族同口径，**不得相加**。
+    pub plane: String,
     pub host_id: String,
     pub host_name: Option<String>,
     /// 观测到这条流的网卡（唯一键的一部分：同一五元组在两块网卡上是两行）。
@@ -266,6 +326,23 @@ mod tests {
         let mut item = record();
         item.record_schema = "wist.host_flow/v2".to_string();
         assert_eq!(item.validate(), Err("unsupported_record_schema"));
+    }
+
+    /// 两个面是**两个闸门、同一套字段**：`record_schema` 决定平面，字段一个字不改。
+    #[test]
+    fn the_nic_schema_is_valid_and_maps_to_the_full_plane() {
+        let mut item = record();
+        assert_eq!(item.plane(), Some(FlowPlane::Internet));
+        item.record_schema = RECORD_SCHEMA_NIC_V1.to_string();
+        assert_eq!(item.plane(), Some(FlowPlane::Full));
+        item.validate().expect("nic schema is valid");
+        assert_eq!(item.to_row().plane, "full");
+
+        // 读数侧的名字是稳定字符串（对外形状），改它就要改契约。
+        assert_eq!(FlowPlane::Internet.as_str(), "internet");
+        assert_eq!(FlowPlane::Full.as_str(), "full");
+        assert_eq!(FlowPlane::parse("full"), Some(FlowPlane::Full));
+        assert_eq!(FlowPlane::parse("all"), None);
     }
 
     #[test]

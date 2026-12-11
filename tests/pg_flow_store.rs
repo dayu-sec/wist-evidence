@@ -16,7 +16,9 @@
 
 #![cfg(feature = "pg")]
 
-use wist_evidence::domain::{FlowRecordIn, RECORD_SCHEMA_V1};
+use wist_evidence::domain::{
+    FlowPlane, FlowQuery, FlowRecordIn, RECORD_SCHEMA_NIC_V1, RECORD_SCHEMA_V1,
+};
 use wist_evidence::infra::{FlowStore, PgFlowStore};
 
 fn database_url() -> Option<String> {
@@ -111,6 +113,76 @@ async fn partitions_are_created_on_demand_and_resends_overwrite() {
         .expect("other tenant");
 }
 
+/// 两个面在**同一窗口、同一五元组**上必须各存一行（唯一键含 `plane`）。
+///
+/// 只有真 PG 能回答：内联唯一约束的键集、`on conflict` 在分区表上的路由、
+/// 以及新列（`plane`）在旧分区上的默认值。
+#[tokio::test]
+#[ignore = "需要真 PG：设置 EVIDENCE_TEST_PG_URL"]
+async fn the_two_planes_coexist_on_the_same_window() {
+    let Some(url) = database_url() else {
+        eprintln!("skip: EVIDENCE_TEST_PG_URL not set");
+        return;
+    };
+    let index = wist_evidence::infra::PgIndex::connect(&url)
+        .await
+        .expect("connect");
+    index.migrate().await.expect("migrate");
+    let store = PgFlowStore::from_pool(index.pool().clone());
+
+    let internet = record(1_789_470_120, "443");
+    let mut overlay = internet.clone();
+    overlay.record_schema = RECORD_SCHEMA_NIC_V1.to_string();
+
+    // 两面各写一次，再把公网面重发一次（覆盖，不新增）。
+    store
+        .insert_batch("c-001", std::slice::from_ref(&internet))
+        .await
+        .expect("internet");
+    store
+        .insert_batch("c-001", &[overlay])
+        .await
+        .expect("overlay");
+    store
+        .insert_batch("c-001", &[internet])
+        .await
+        .expect("resend");
+
+    let since = chrono::DateTime::from_timestamp(1_789_470_000, 0).expect("since");
+    let until = chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until");
+    let filter = |plane| FlowQuery {
+        host_id: None,
+        peer: None,
+        direction: None,
+        protocol: None,
+        since,
+        until,
+        exclude: Vec::new(),
+        bytes_gt: None,
+        plane,
+    };
+
+    let all = store
+        .query("c-001", &filter(None), 10, None)
+        .await
+        .expect("all planes");
+    assert_eq!(all.len(), 2, "两个面各一行（重发不新增）");
+
+    let internet_rows = store
+        .query("c-001", &filter(Some(FlowPlane::Internet)), 10, None)
+        .await
+        .expect("internet");
+    assert_eq!(internet_rows.len(), 1);
+    assert_eq!(internet_rows[0].plane, "internet");
+
+    let full_rows = store
+        .query("c-001", &filter(Some(FlowPlane::Full)), 10, None)
+        .await
+        .expect("full");
+    assert_eq!(full_rows.len(), 1);
+    assert_eq!(full_rows[0].plane, "full");
+}
+
 /// 读路径的真机契约：`order by` 跨分区、可选筛选绑定、peers 的 `filter (...)` 聚合。
 ///
 /// 这三件在内存实现里验不到：分区裁剪、`count(*) filter` 的结果类型（`bigint`
@@ -158,6 +230,7 @@ async fn queries_and_peer_rollups_work_across_partitions() {
         until,
         exclude: Vec::new(),
         bytes_gt: None,
+        plane: None,
     };
     let rows = store.query(TENANT, &all, 10, None).await.expect("query");
     assert_eq!(rows.len(), 3);
@@ -220,7 +293,14 @@ async fn queries_and_peer_rollups_work_across_partitions() {
 
     // peers：1.1.1.1 对 host-a 是宿（出站两条）、对 host-b 是源（入站一条）。
     let hosts = store
-        .peers(TENANT, "1.1.1.1", since, until, 10)
+        .peers(
+            TENANT,
+            wist_evidence::domain::FlowPlane::Internet,
+            "1.1.1.1",
+            since,
+            until,
+            10,
+        )
         .await
         .expect("peers");
     assert_eq!(hosts.len(), 2);

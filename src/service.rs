@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use crate::domain::Artifact;
 use crate::domain::artifact::{Durability, new_artifact_id, object_key};
-use crate::domain::flow::{FlowPage, FlowPeerRow, FlowQuery};
+use crate::domain::flow::{FlowPage, FlowPeerRow, FlowPlane, FlowQuery};
 use crate::domain::kind::{Kind, RetentionClass, Sensitivity, Verdict};
 use crate::infra::{Backends, FlowStoreStats, IndexError, ListFilter, ObjectMeta, StoreError};
 
@@ -247,6 +247,19 @@ struct PreparedWrite {
     durability: Durability,
     gateway_id: Option<String>,
     reported_at: DateTime<Utc>,
+}
+
+/// 对端反查的入参。
+///
+/// 单独一个结构体而不是继续加形参：再添一个参数就会超过 clippy 的 7 个上限，
+/// 而这些值在调用点总是一起出现（平面 + 地址 + 窗口 + 条数）。
+pub struct FlowPeerQuery<'a> {
+    /// 只看哪个面：两个面在同一个对端上可能有逐字相同的窗口，**不得相加**。
+    pub plane: FlowPlane,
+    pub addr: &'a str,
+    pub since: DateTime<Utc>,
+    pub until: DateTime<Utc>,
+    pub limit: usize,
 }
 
 impl EvidenceService {
@@ -635,14 +648,14 @@ impl EvidenceService {
     }
 
     /// 「谁连过 `addr`」：入站看 `dstaddr`、出站看 `srcaddr`，按主机汇总。
+    ///
+    /// `plane` 必填：两个面在同一个对端上可能有逐字相同的窗口，不加平面会把同一批
+    /// 字节算两遍。
     pub async fn flow_peers(
         &self,
         principal: &ReadPrincipal,
         tenant_id: &str,
-        addr: &str,
-        since: DateTime<Utc>,
-        until: DateTime<Utc>,
-        limit: usize,
+        query: &FlowPeerQuery<'_>,
     ) -> Result<Vec<FlowPeerRow>, ReadError> {
         if !principal.can_read_flows() {
             return Err(ReadError::NotFound);
@@ -660,10 +673,11 @@ impl EvidenceService {
         store
             .peers(
                 tenant_id,
-                addr,
-                since,
-                until,
-                limit.clamp(1, MAX_LIST_LIMIT),
+                query.plane,
+                query.addr,
+                query.since,
+                query.until,
+                query.limit.clamp(1, MAX_LIST_LIMIT),
             )
             .await
             .map_err(|err| ReadError::Backend(err.to_string()))

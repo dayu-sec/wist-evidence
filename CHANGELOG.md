@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## 0.7.0 · 2026-12-11
+
+### 新增（网卡全流量记录入库：`wist.nic_flow/v1` + 平面维度）
+
+背景：网关的「指定网卡」面（`InterfaceFlow`，平台按主机配 `iface:<name>`）产出
+`wist.nic_flow/v1` 记录。之前证据服务只认 `wist.host_flow/v1`，这类记录会被
+`unsupported_record_schema` 整条拒收 —— 现场表现为「记录在数据面落盘、页面一条也查不到」。
+
+- 写入接受两种 `record_schema`（字段集完全相同，由 `FlowPlane` 映射成平面）：
+  `wist.host_flow/v1` → `internet`，`wist.nic_flow/v1` → `full`。
+- `flow_window` 新增 `plane` 列（迁移 `0005`，老数据默认 `internet`），
+  幂等唯一键改为 `… + plane + …`：同一张卡、同一五元组、同一窗口在两个面上是**两行**
+  （采集共享、记录两份，**不得相加**）。
+- 查询新增 `plane`：`internet`（**默认**，保持历史口径）/ `full` / `all`（仅列表）。
+  `peers` 只接受 `internet` / `full`：两个面混在一起会把同一批字节算两遍。
+- 返回行新增 `plane` 字段；新增 `(tenant_id, plane, window_start)` 索引。
+
+### 升级顺序
+
+先跑迁移再用新版本（迁移向后兼容：老版本写入会落默认 `internet`，唯一键多一列不影响老写入）。
+
 ## 0.6.1 · 2026-12-06
 
 ### 新增（流记录的入库计数端点）

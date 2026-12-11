@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::domain::flow::{FlowPeerRow, FlowQuery, FlowRecordIn, FlowRow};
+use crate::domain::flow::{FlowPeerRow, FlowPlane, FlowQuery, FlowRecordIn, FlowRow};
 
 #[derive(Debug)]
 pub enum FlowError {
@@ -74,14 +74,30 @@ pub trait FlowStore: Send + Sync {
     ) -> Result<Vec<FlowRow>, FlowError>;
 
     /// 「谁连过 `addr`」：入站看 `dstaddr`、出站看 `srcaddr`，按主机汇总。
+    ///
+    /// `plane` 必填：两个面在同一个公网对端上会有逐字相同的窗口，不加平面会把同一批
+    /// 字节算两遍（两族不得相加）。
     async fn peers(
         &self,
         tenant_id: &str,
+        plane: FlowPlane,
         addr: &str,
         since: DateTime<Utc>,
         until: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<FlowPeerRow>, FlowError>;
+}
+
+/// 未知 `record_schema` 不得进存储：接口层已经挡过（[`FlowRecordIn::validate`]），
+/// 到这里说明校验漏了一步 —— 按后端错处理比静默当 `internet` 存下去诚实。
+fn reject_unknown_schemas(records: &[FlowRecordIn]) -> Result<(), FlowError> {
+    match records.iter().find(|record| record.plane().is_none()) {
+        Some(record) => Err(FlowError::Backend(format!(
+            "unsupported record_schema {:?} reached the store",
+            record.record_schema
+        ))),
+        None => Ok(()),
+    }
 }
 
 // ── 内存实现（测试 / 未编 pg 的部署） ─────────────────────────────────────────
@@ -101,8 +117,10 @@ impl MemoryFlowStore {
     }
 
     fn key(tenant_id: &str, record: &FlowRecordIn) -> String {
+        // 平面进幂等键：同一五元组、同一窗口在两个面上是**两行**（不得相加）。
         format!(
-            "{tenant_id}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{tenant_id}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            record.plane().map_or("internet", FlowPlane::as_str),
             record.collector_instance_id,
             record.ifname,
             record.direction,
@@ -129,6 +147,7 @@ impl FlowStore for MemoryFlowStore {
         tenant_id: &str,
         records: &[FlowRecordIn],
     ) -> Result<FlowWriteOutcome, FlowError> {
+        reject_unknown_schemas(records)?;
         let mut rows = self.rows.lock().expect("flow store poisoned");
         let mut accepted = 0;
         for record in records {
@@ -209,6 +228,11 @@ impl FlowStore for MemoryFlowStore {
                     .iter()
                     .any(|addr| record.srcaddr == *addr || record.dstaddr == *addr)
             })
+            .filter(|record| {
+                filter
+                    .plane
+                    .is_none_or(|plane| record.plane() == Some(plane))
+            })
             .filter(|record| filter.bytes_gt.is_none_or(|minimum| record.bytes > minimum))
             .collect();
         matched.sort_by(|left, right| {
@@ -233,6 +257,7 @@ impl FlowStore for MemoryFlowStore {
     async fn peers(
         &self,
         tenant_id: &str,
+        plane: FlowPlane,
         addr: &str,
         since: DateTime<Utc>,
         until: DateTime<Utc>,
@@ -246,6 +271,10 @@ impl FlowStore for MemoryFlowStore {
             .filter(|(key, _)| key.starts_with(&prefix))
             .map(|(_, record)| record)
         {
+            // 同一对端在两个面上都有记录时逐字相同：不按平面分离就会算两遍。
+            if record.plane() != Some(plane) {
+                continue;
+            }
             if record.start < since.timestamp() || record.start >= until.timestamp() {
                 continue;
             }
@@ -301,15 +330,56 @@ mod pg {
     use sqlx::types::Json;
     use sqlx::{PgPool, QueryBuilder};
 
-    use crate::domain::flow::{FlowPeerRow, FlowQuery, FlowRecordIn, FlowRow};
+    use crate::domain::flow::{FlowPeerRow, FlowPlane, FlowQuery, FlowRecordIn, FlowRow};
 
-    use super::{FlowError, FlowStore, FlowStoreStats, FlowWriteOutcome};
+    use super::{FlowError, FlowStore, FlowStoreStats, FlowWriteOutcome, reject_unknown_schemas};
 
     #[derive(Debug)]
     pub struct PgFlowStore {
         pool: PgPool,
-        /// 已经确认存在的分区（按 UTC 日期缓存，避免每批都发一条 DDL）。
-        known_partitions: std::sync::Mutex<std::collections::HashSet<NaiveDate>>,
+        /// 已经确认存在的分区（表名 + UTC 日期）——两张表各建各的分区。
+        known_partitions: std::sync::Mutex<std::collections::HashSet<(&'static str, NaiveDate)>>,
+    }
+
+    /// 平面 → 表名。只映射到两张固定的表，没有任何外部输入参与拼接。
+    fn table_for(plane: FlowPlane) -> &'static str {
+        match plane {
+            FlowPlane::Internet => "flow_window",
+            FlowPlane::Full => "flow_nic_window",
+        }
+    }
+
+    /// 查询语句：两张表同构，只有表名与 `plane` 字面量不同。
+    ///
+    /// `plane = None` 用 `union all` 把两张表拼起来（列里带字面量 `plane` 供读侧区分）。
+    /// 插值全部来自 [`table_for`] 与 `FlowPlane::as_str`（枚举常量）。
+    fn flow_query_sql(plane: Option<FlowPlane>) -> String {
+        const COLUMNS: &str = "host_id, host_name, ifname, direction, protocol, srcaddr, srcport, \
+             dstaddr, dstport, icmp_type, icmp_code, window_start, window_seconds, packets, bytes, \
+             truncated, partial, partial_reason";
+        const FILTERS: &str = "where tenant_id = $1 \
+             and window_start >= $2 and window_start < $3 \
+             and ($4::text is null or host_id = $4) \
+             and ($5::text is null or direction = $5) \
+             and ($6::text is null or protocol = $6) \
+             and ($7::text is null or srcaddr = $7 or dstaddr = $7) \
+             and not (srcaddr = any($10::text[]) or dstaddr = any($10::text[])) \
+             and ($11::bigint is null or bytes > $11)";
+        const ORDER: &str = "order by window_start desc, host_id, direction, protocol, \
+             srcaddr, srcport, dstaddr, dstport limit $8 offset $9";
+        match plane {
+            Some(plane) => format!(
+                "select '{}' as plane, {COLUMNS} from {} {FILTERS} {ORDER}",
+                plane.as_str(),
+                table_for(plane)
+            ),
+            None => format!(
+                "select * from (select 'internet' as plane, {COLUMNS} from flow_window {FILTERS} \
+                 union all \
+                 select 'full' as plane, {COLUMNS} from flow_nic_window {FILTERS}\
+                 ) t {ORDER}"
+            ),
+        }
     }
 
     impl PgFlowStore {
@@ -337,14 +407,18 @@ mod pg {
                 .date_naive()
         }
 
-        /// 确保某天的分区存在。并发撞 `42P07`（duplicate_table）视为成功。
-        async fn ensure_partition(&self, day: NaiveDate) -> Result<bool, FlowError> {
+        /// 确保某张表某天的分区存在。并发撞 `42P07`（duplicate_table）视为成功。
+        async fn ensure_partition(
+            &self,
+            table: &'static str,
+            day: NaiveDate,
+        ) -> Result<bool, FlowError> {
             {
                 let known = self
                     .known_partitions
                     .lock()
                     .expect("partition set poisoned");
-                if known.contains(&day) {
+                if known.contains(&(table, day)) {
                     return Ok(false);
                 }
             }
@@ -352,10 +426,11 @@ mod pg {
             let next = day.succ_opt().ok_or_else(|| {
                 FlowError::Backend(format!("partition day {day} has no successor"))
             })?;
-            // 名字里的日期与边界都来自 `NaiveDate`（已格式化成 `%Y-%m-%d`），不可能带引号。
-            let name = day.format("flow_window_p%Y%m%d");
+            // 名字里的表名来自 [`table_for`]，日期来自 `NaiveDate`（`%Y-%m-%d`），
+            // 都不可能带引号或分号。
+            let name = format!("{table}_p{}", day.format("%Y%m%d"));
             let ddl = format!(
-                "create table if not exists {name} partition of flow_window \
+                "create table if not exists {name} partition of {table} \
                  for values from ('{day} 00:00:00+00') to ('{next} 00:00:00+00')"
             );
 
@@ -383,13 +458,14 @@ mod pg {
             self.known_partitions
                 .lock()
                 .expect("partition set poisoned")
-                .insert(day);
+                .insert((table, day));
             Ok(true)
         }
     }
 
     #[derive(Debug, sqlx::FromRow)]
     struct FlowRowDb {
+        plane: String,
         host_id: String,
         host_name: Option<String>,
         ifname: String,
@@ -418,6 +494,7 @@ mod pg {
     impl From<FlowRowDb> for FlowRow {
         fn from(row: FlowRowDb) -> Self {
             Self {
+                plane: row.plane,
                 host_id: row.host_id,
                 host_name: row.host_name,
                 ifname: row.ifname,
@@ -471,6 +548,9 @@ mod pg {
 
         /// 时间倒序查询。可选筛选全部用 `$n is null or …` 的静态语句盖住
         /// （sqlx 0.9 不接受拼出来的 SQL），分页用 offset —— 与索引层同一个口径。
+        ///
+        /// 两个面各一张表（`flow_window` / `flow_nic_window`）：`plane` 未指定时用
+        /// `union all` 拼起来，列里补一个字面量 `plane` 供读侧区分。
         async fn query(
             &self,
             tenant_id: &str,
@@ -482,61 +562,49 @@ mod pg {
                 .and_then(|raw| raw.parse().ok())
                 .unwrap_or(0_i64)
                 .max(0);
-            let rows = sqlx::query_as::<_, FlowRowDb>(
-                "select host_id, host_name, ifname, direction, protocol, srcaddr, srcport, \
-                 dstaddr, dstport, icmp_type, icmp_code, window_start, window_seconds, packets, \
-                 bytes, truncated, partial, partial_reason \
-                 from flow_window \
-                 where tenant_id = $1 \
-                   and window_start >= $2 and window_start < $3 \
-                   and ($4::text is null or host_id = $4) \
-                   and ($5::text is null or direction = $5) \
-                   and ($6::text is null or protocol = $6) \
-                   and ($7::text is null or srcaddr = $7 or dstaddr = $7) \
-                   and not (srcaddr = any($10::text[]) or dstaddr = any($10::text[])) \
-                   and ($11::bigint is null or bytes > $11) \
-                 order by window_start desc, host_id, direction, protocol, \
-                          srcaddr, srcport, dstaddr, dstport \
-                 limit $8 offset $9",
-            )
-            .bind(tenant_id)
-            .bind(filter.since)
-            .bind(filter.until)
-            .bind(filter.host_id.as_deref())
-            .bind(filter.direction.as_deref())
-            .bind(filter.protocol.as_deref())
-            .bind(filter.peer.as_deref())
-            .bind(limit as i64)
-            .bind(offset)
-            .bind(filter.exclude.clone())
-            .bind(
-                filter
-                    .bytes_gt
-                    .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
-            )
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|err| FlowError::Backend(format!("query flow_window: {err}")))?;
+            let rows =
+                sqlx::query_as::<_, FlowRowDb>(sqlx::AssertSqlSafe(flow_query_sql(filter.plane)))
+                    .bind(tenant_id)
+                    .bind(filter.since)
+                    .bind(filter.until)
+                    .bind(filter.host_id.as_deref())
+                    .bind(filter.direction.as_deref())
+                    .bind(filter.protocol.as_deref())
+                    .bind(filter.peer.as_deref())
+                    .bind(limit as i64)
+                    .bind(offset)
+                    .bind(filter.exclude.clone())
+                    .bind(
+                        filter
+                            .bytes_gt
+                            .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+                    )
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|err| FlowError::Backend(format!("query flow windows: {err}")))?;
             Ok(rows.into_iter().map(FlowRow::from).collect())
         }
 
         /// 「谁连过 `addr`」：入站看 `dstaddr`、出站看 `srcaddr`，按主机各算一遍。
+        ///
+        /// 平面由**表**表达（不跨表聚合）：两个面在同一个对端上会有逐字相同的窗口。
         async fn peers(
             &self,
             tenant_id: &str,
+            plane: FlowPlane,
             addr: &str,
             since: DateTime<Utc>,
             until: DateTime<Utc>,
             limit: usize,
         ) -> Result<Vec<FlowPeerRow>, FlowError> {
-            let rows = sqlx::query_as::<_, FlowPeerRowDb>(
+            let sql = format!(
                 "select host_id, \
                         max(host_name) as host_name, \
                         count(*) filter (where srcaddr = $4) as flows_in, \
                         coalesce(sum(bytes) filter (where srcaddr = $4), 0)::bigint as bytes_in, \
                         count(*) filter (where dstaddr = $4) as flows_out, \
                         coalesce(sum(bytes) filter (where dstaddr = $4), 0)::bigint as bytes_out \
-                 from flow_window \
+                 from {} \
                  where tenant_id = $1 \
                    and window_start >= $2 and window_start < $3 \
                    and (srcaddr = $4 or dstaddr = $4) \
@@ -545,15 +613,17 @@ mod pg {
                            + coalesce(sum(bytes) filter (where dstaddr = $4), 0)) desc, \
                           host_id \
                  limit $5",
-            )
-            .bind(tenant_id)
-            .bind(since)
-            .bind(until)
-            .bind(addr)
-            .bind(limit as i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|err| FlowError::Backend(format!("query flow peers: {err}")))?;
+                table_for(plane)
+            );
+            let rows = sqlx::query_as::<_, FlowPeerRowDb>(sqlx::AssertSqlSafe(sql))
+                .bind(tenant_id)
+                .bind(since)
+                .bind(until)
+                .bind(addr)
+                .bind(limit as i64)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|err| FlowError::Backend(format!("query flow peers: {err}")))?;
             Ok(rows.into_iter().map(FlowPeerRow::from).collect())
         }
 
@@ -562,95 +632,108 @@ mod pg {
             tenant_id: &str,
             records: &[FlowRecordIn],
         ) -> Result<FlowWriteOutcome, FlowError> {
+            reject_unknown_schemas(records)?;
             let mut partitions = 0;
-            let mut days: Vec<NaiveDate> = records
-                .iter()
-                .map(|record| Self::partition_day(record.start))
-                .collect();
-            days.sort_unstable();
-            days.dedup();
-            for day in days {
-                if self.ensure_partition(day).await? {
-                    partitions += 1;
+            // 按平面分流到各自的表 —— 表名只来自枚举（`table_for`），没有外部输入。
+            for plane in FlowPlane::ALL {
+                let batch: Vec<&FlowRecordIn> = records
+                    .iter()
+                    .filter(|record| record.plane() == Some(plane))
+                    .collect();
+                if batch.is_empty() {
+                    continue;
                 }
+                let table = table_for(plane);
+
+                let mut days: Vec<NaiveDate> = batch
+                    .iter()
+                    .map(|record| Self::partition_day(record.start))
+                    .collect();
+                days.sort_unstable();
+                days.dedup();
+                for day in days {
+                    if self.ensure_partition(table, day).await? {
+                        partitions += 1;
+                    }
+                }
+
+                let mut builder: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
+                    "insert into {table} (\
+                     tenant_id, collector_instance_id, ifname, direction, protocol, \
+                     srcaddr, srcport, dstaddr, dstport, icmp_type, icmp_code, \
+                     window_start, window_seconds, host_id, host_name, ifindex, if_mac, \
+                     local_addrs, kernel, packets, bytes, wire_bytes, skb_count, gso_skb_count, \
+                     truncated, dropped, partial, partial_reason, coverage, source, capture) "
+                ));
+
+                builder.push_values(batch.iter(), |mut row, record| {
+                    let window_start = DateTime::<Utc>::from_timestamp(record.start, 0)
+                        .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"));
+                    row.push_bind(tenant_id)
+                        .push_bind(&record.collector_instance_id)
+                        .push_bind(&record.ifname)
+                        .push_bind(&record.direction)
+                        .push_bind(&record.protocol)
+                        .push_bind(&record.srcaddr)
+                        .push_bind(&record.srcport)
+                        .push_bind(&record.dstaddr)
+                        .push_bind(&record.dstport)
+                        .push_bind(record.icmp_type.as_deref().unwrap_or(""))
+                        .push_bind(record.icmp_code.as_deref().unwrap_or(""))
+                        .push_bind(window_start)
+                        .push_bind(i32::try_from(record.window_seconds).unwrap_or(60))
+                        .push_bind(&record.host_id)
+                        .push_bind(record.host_name.as_deref())
+                        .push_bind(record.ifindex)
+                        .push_bind(record.if_mac.as_deref())
+                        .push_bind(Json(&record.local_addrs))
+                        .push_bind(record.kernel.as_deref())
+                        .push_bind(record.packets as i64)
+                        .push_bind(record.bytes as i64)
+                        .push_bind(record.wire_bytes.map(|value| value as i64))
+                        .push_bind(record.skb_count.map(|value| value as i64))
+                        .push_bind(record.gso_skb_count.map(|value| value as i64))
+                        .push_bind(record.truncated)
+                        .push_bind(i32::try_from(record.dropped).unwrap_or(i32::MAX))
+                        .push_bind(record.partial.unwrap_or(false))
+                        .push_bind(record.partial_reason.as_deref())
+                        .push_bind(&record.coverage)
+                        .push_bind(&record.source)
+                        .push_bind(&record.capture);
+                });
+
+                builder.push(
+                    " on conflict (tenant_id, collector_instance_id, ifname, direction, protocol, \
+                     srcaddr, srcport, dstaddr, dstport, icmp_type, icmp_code, window_start) \
+                     do update set \
+                     window_seconds = excluded.window_seconds, \
+                     host_id = excluded.host_id, \
+                     host_name = excluded.host_name, \
+                     ifindex = excluded.ifindex, \
+                     if_mac = excluded.if_mac, \
+                     local_addrs = excluded.local_addrs, \
+                     kernel = excluded.kernel, \
+                     packets = excluded.packets, \
+                     bytes = excluded.bytes, \
+                     wire_bytes = excluded.wire_bytes, \
+                     skb_count = excluded.skb_count, \
+                     gso_skb_count = excluded.gso_skb_count, \
+                     truncated = excluded.truncated, \
+                     dropped = excluded.dropped, \
+                     partial = excluded.partial, \
+                     partial_reason = excluded.partial_reason, \
+                     coverage = excluded.coverage, \
+                     source = excluded.source, \
+                     capture = excluded.capture, \
+                     ingested_at = now()",
+                );
+
+                builder
+                    .build()
+                    .execute(&self.pool)
+                    .await
+                    .map_err(|err| FlowError::Backend(format!("upsert {table}: {err}")))?;
             }
-
-            let mut builder: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
-                "insert into flow_window (\
-                 tenant_id, collector_instance_id, ifname, direction, protocol, \
-                 srcaddr, srcport, dstaddr, dstport, icmp_type, icmp_code, \
-                 window_start, window_seconds, host_id, host_name, ifindex, if_mac, \
-                 local_addrs, kernel, packets, bytes, wire_bytes, skb_count, gso_skb_count, \
-                 truncated, dropped, partial, partial_reason, coverage, source, capture) ",
-            );
-
-            builder.push_values(records, |mut row, record| {
-                let window_start = DateTime::<Utc>::from_timestamp(record.start, 0)
-                    .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"));
-                row.push_bind(tenant_id)
-                    .push_bind(&record.collector_instance_id)
-                    .push_bind(&record.ifname)
-                    .push_bind(&record.direction)
-                    .push_bind(&record.protocol)
-                    .push_bind(&record.srcaddr)
-                    .push_bind(&record.srcport)
-                    .push_bind(&record.dstaddr)
-                    .push_bind(&record.dstport)
-                    .push_bind(record.icmp_type.as_deref().unwrap_or(""))
-                    .push_bind(record.icmp_code.as_deref().unwrap_or(""))
-                    .push_bind(window_start)
-                    .push_bind(i32::try_from(record.window_seconds).unwrap_or(60))
-                    .push_bind(&record.host_id)
-                    .push_bind(record.host_name.as_deref())
-                    .push_bind(record.ifindex)
-                    .push_bind(record.if_mac.as_deref())
-                    .push_bind(Json(&record.local_addrs))
-                    .push_bind(record.kernel.as_deref())
-                    .push_bind(record.packets as i64)
-                    .push_bind(record.bytes as i64)
-                    .push_bind(record.wire_bytes.map(|value| value as i64))
-                    .push_bind(record.skb_count.map(|value| value as i64))
-                    .push_bind(record.gso_skb_count.map(|value| value as i64))
-                    .push_bind(record.truncated)
-                    .push_bind(i32::try_from(record.dropped).unwrap_or(i32::MAX))
-                    .push_bind(record.partial.unwrap_or(false))
-                    .push_bind(record.partial_reason.as_deref())
-                    .push_bind(&record.coverage)
-                    .push_bind(&record.source)
-                    .push_bind(&record.capture);
-            });
-
-            builder.push(
-                " on conflict (tenant_id, collector_instance_id, ifname, direction, protocol, \
-                 srcaddr, srcport, dstaddr, dstport, icmp_type, icmp_code, window_start) \
-                 do update set \
-                 window_seconds = excluded.window_seconds, \
-                 host_id = excluded.host_id, \
-                 host_name = excluded.host_name, \
-                 ifindex = excluded.ifindex, \
-                 if_mac = excluded.if_mac, \
-                 local_addrs = excluded.local_addrs, \
-                 kernel = excluded.kernel, \
-                 packets = excluded.packets, \
-                 bytes = excluded.bytes, \
-                 wire_bytes = excluded.wire_bytes, \
-                 skb_count = excluded.skb_count, \
-                 gso_skb_count = excluded.gso_skb_count, \
-                 truncated = excluded.truncated, \
-                 dropped = excluded.dropped, \
-                 partial = excluded.partial, \
-                 partial_reason = excluded.partial_reason, \
-                 coverage = excluded.coverage, \
-                 source = excluded.source, \
-                 capture = excluded.capture, \
-                 ingested_at = now()",
-            );
-
-            builder
-                .build()
-                .execute(&self.pool)
-                .await
-                .map_err(|err| FlowError::Backend(format!("upsert flow_window: {err}")))?;
 
             Ok(FlowWriteOutcome {
                 accepted: records.len(),
@@ -662,12 +745,16 @@ mod pg {
             // `count(*)` 走 `(tenant_id, window_start)` 分区索引；调用方保证只在
             // 每个租户的第一次读时走到这里（之后都是进程内原子量）。
             let (total, last_at): (i64, Option<DateTime<Utc>>) = sqlx::query_as(
-                "select count(*), max(ingested_at) from flow_window where tenant_id = $1",
+                "select count(*)::bigint, max(ingested_at) from (\
+                   select ingested_at from flow_window where tenant_id = $1 \
+                   union all \
+                   select ingested_at from flow_nic_window where tenant_id = $1\
+                 ) t",
             )
             .bind(tenant_id)
             .fetch_one(&self.pool)
             .await
-            .map_err(|err| FlowError::Backend(format!("stats flow_window: {err}")))?;
+            .map_err(|err| FlowError::Backend(format!("stats flow windows: {err}")))?;
             Ok(FlowStoreStats {
                 total: total.max(0) as u64,
                 last_at_ms: last_at.map(|at| at.timestamp_millis()),
@@ -728,6 +815,51 @@ mod tests {
         assert_eq!(first.accepted, 1);
         let second = store.insert_batch("c-001", &batch).await.expect("second");
         assert_eq!(second.accepted, 0, "同键重发应当被覆盖而不是新增");
+    }
+
+    /// 同一个五元组、同一窗口在两个面上是**两行**：幂等键含平面。
+    #[tokio::test]
+    async fn the_two_planes_are_two_rows_in_memory_too() {
+        let store = MemoryFlowStore::new();
+        let internet = record(1_789_470_120, "443");
+        let mut overlay = internet.clone();
+        overlay.record_schema = crate::domain::flow::RECORD_SCHEMA_NIC_V1.to_string();
+
+        assert_eq!(
+            store
+                .insert_batch("c-001", std::slice::from_ref(&internet))
+                .await
+                .unwrap()
+                .accepted,
+            1
+        );
+        assert_eq!(
+            store
+                .insert_batch("c-001", &[overlay])
+                .await
+                .unwrap()
+                .accepted,
+            1,
+            "另一面的同一条记录不能被当成重发"
+        );
+        assert_eq!(
+            store
+                .insert_batch("c-001", &[internet])
+                .await
+                .unwrap()
+                .accepted,
+            0,
+            "同一面重发仍是覆盖"
+        );
+    }
+
+    /// 未知版本不得进存储：接口层该挡的都挡了，到这里还出现就是校验漏了一步。
+    #[tokio::test]
+    async fn an_unknown_schema_never_reaches_storage() {
+        let store = MemoryFlowStore::new();
+        let mut bad = record(1_789_470_120, "443");
+        bad.record_schema = "wist.host_flow/v9".to_string();
+        assert!(store.insert_batch("c-001", &[bad]).await.is_err());
     }
 
     /// 租户是幂等键的第一段：两个客户写同一份记录是两条不同的行。

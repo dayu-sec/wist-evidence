@@ -15,7 +15,9 @@ use tower::ServiceExt;
 
 use wist_evidence::api::{self, ReadState};
 use wist_evidence::domain::Kind;
-use wist_evidence::domain::flow::{FlowQuery, FlowRecordIn, RECORD_SCHEMA_V1};
+use wist_evidence::domain::flow::{
+    FlowQuery, FlowRecordIn, RECORD_SCHEMA_NIC_V1, RECORD_SCHEMA_V1,
+};
 use wist_evidence::infra::{
     Backend, Backends, FlowStore, MemoryFlowStore, MemoryIndex, MemoryObjectStore,
 };
@@ -333,6 +335,7 @@ async fn a_bad_filter_is_a_400_not_an_empty_list() {
         format!("/internal/flows?{WINDOW}&bytes_gt=abc"),
         format!("/internal/flows?{WINDOW}&bytes_gt=-1"),
         format!("/internal/flows?{WINDOW}&bytes_gt=1.5"),
+        format!("/internal/flows?{WINDOW}&plane=sideways"),
         "/internal/flows?since=2026-09-16T00:00:00Z&until=2026-09-15T00:00:00Z".to_string(),
         "/internal/flows?since=2025-01-01T00:00:00Z&until=2026-09-15T00:00:00Z".to_string(),
         "/internal/flows?since=yesterday".to_string(),
@@ -381,6 +384,106 @@ async fn the_wrong_scope_is_404_even_with_a_valid_tenant() {
         .expect("request");
     let response = app.clone().oneshot(request).await.expect("response");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+/// 两个面同五元组、同窗口必须各存一行；列表默认只看 `internet`（历史口径）。
+#[tokio::test]
+async fn planes_coexist_and_the_list_defaults_to_internet() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    let app = read_router(flows.clone());
+    let internet = record(
+        1_789_470_120,
+        "host-1",
+        "out",
+        "10.118.0.14",
+        "1.1.1.1",
+        "50000",
+    );
+    // 同一张网卡、同一五元组、同一窗口：只有 `record_schema` 不同（采集共享、记录两份）。
+    let mut overlay = internet.clone();
+    overlay.record_schema = RECORD_SCHEMA_NIC_V1.to_string();
+    flows
+        .insert_batch(CUST, &[internet, overlay])
+        .await
+        .expect("seed");
+
+    let (status, body) = get(&app, &format!("/internal/flows?{WINDOW}"), Some(CUST)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "默认只回公网面：{body}");
+    assert_eq!(rows[0]["plane"], "internet");
+
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows?{WINDOW}&plane=full"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "{body}");
+    assert_eq!(rows[0]["plane"], "full");
+
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows?{WINDOW}&plane=all"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"].as_array().expect("rows").len(),
+        2,
+        "plane=all 才拿到两个面：{body}"
+    );
+}
+
+/// 对端反查必须分面：同一对端的两个窗口逐字相同，混在一起会把字节算两遍。
+#[tokio::test]
+async fn peers_are_scoped_to_one_plane() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    let app = read_router(flows.clone());
+    let internet = record(
+        1_789_470_120,
+        "host-1",
+        "out",
+        "10.118.0.14",
+        "1.1.1.1",
+        "50000",
+    );
+    let mut overlay = internet.clone();
+    overlay.record_schema = RECORD_SCHEMA_NIC_V1.to_string();
+    flows
+        .insert_batch(CUST, &[internet, overlay])
+        .await
+        .expect("seed");
+
+    for (query, expected) in [
+        (format!("/internal/flows/peers?addr=1.1.1.1&{WINDOW}"), 100),
+        (
+            format!("/internal/flows/peers?addr=1.1.1.1&plane=full&{WINDOW}"),
+            100,
+        ),
+    ] {
+        let (status, body) = get(&app, &query, Some(CUST)).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        let hosts = body["hosts"].as_array().expect("hosts");
+        assert_eq!(hosts.len(), 1, "{query}: {body}");
+        assert_eq!(
+            hosts[0]["bytes_out"], expected,
+            "平面过滤不能把两个面加在一起：{query}: {body}"
+        );
+    }
+
+    // 反查不提供 `all`：那正是“两族相加”。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/peers?addr=1.1.1.1&plane=all&{WINDOW}"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "flow_query_invalid");
 }
 
 #[tokio::test]
@@ -515,6 +618,7 @@ async fn memory_order_matches_the_documented_order() {
         until: chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until"),
         exclude: Vec::new(),
         bytes_gt: None,
+        plane: None,
     };
     let page = store.query(CUST, &filter, 10, None).await.expect("query");
     assert_eq!(page[0].host_id, "host-a");
@@ -540,6 +644,7 @@ async fn exclude_hides_rows_on_either_side() {
         until: chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until"),
         exclude: vec!["1.1.1.1".to_string()],
         bytes_gt: None,
+        plane: None,
     };
     let page = store.query(CUST, &excluded, 10, None).await.expect("query");
     assert_eq!(page.len(), 1);
@@ -575,6 +680,7 @@ async fn bytes_gt_drops_small_windows() {
         until: chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until"),
         exclude: Vec::new(),
         bytes_gt: Some(256),
+        plane: None,
     };
     let page = store.query(CUST, &filter, 10, None).await.expect("query");
     assert_eq!(page.len(), 1);

@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 
-use crate::domain::flow::{DEFAULT_QUERY_LIMIT, FlowQuery, MAX_QUERY_RANGE_SECONDS};
+use crate::domain::flow::{DEFAULT_QUERY_LIMIT, FlowPlane, FlowQuery, MAX_QUERY_RANGE_SECONDS};
 use crate::service::ReadError;
 
 use super::ReadState;
@@ -48,6 +48,12 @@ pub struct FlowQueryParams {
     /// 字节下限：只返回 `bytes` **严格大于**该值的行（非负整数）。
     #[serde(default)]
     pub bytes_gt: Option<String>,
+    /// 观测面：`internet`（默认，历史口径）/ `full` / `all`。
+    ///
+    /// 默认是 `internet` —— 这个端点一直只回「一端是公网」的记录，
+    /// 全流量面是新数据，不能让老调用方在无感知的情况下看到口径变了。
+    #[serde(default)]
+    pub plane: Option<String>,
     /// RFC3339；缺省 `until - 1h`。
     #[serde(default)]
     pub since: Option<String>,
@@ -67,6 +73,9 @@ pub struct PeerQueryParams {
     /// 必填：要看「谁连过这个地址」。
     #[serde(default)]
     pub addr: Option<String>,
+    /// 观测面：`internet`（默认）/ `full`。
+    #[serde(default)]
+    pub plane: Option<String>,
     #[serde(default)]
     pub since: Option<String>,
     #[serde(default)]
@@ -164,6 +173,10 @@ pub async fn list_flows(
         until,
         exclude,
         bytes_gt,
+        plane: match plane_filter(params.plane.as_deref()) {
+            Ok(plane) => plane,
+            Err(message) => return bad_request("flow_query_invalid", message),
+        },
     };
     match state
         .service
@@ -217,15 +230,44 @@ pub async fn peers(
         .flow_peers(
             &principal,
             &tenant,
-            &addr,
-            since,
-            until,
-            params.limit.unwrap_or(200),
+            &crate::service::FlowPeerQuery {
+                // 对端反查也要分面：同一公网对端在两个面上有逐字相同的窗口。
+                plane: match plane_peer_filter(params.plane.as_deref()) {
+                    Ok(plane) => plane,
+                    Err(message) => return bad_request("flow_query_invalid", message),
+                },
+                addr: &addr,
+                since,
+                until,
+                limit: params.limit.unwrap_or(200),
+            },
         )
         .await
     {
         Ok(hosts) => Json(serde_json::json!({ "hosts": hosts })).into_response(),
         Err(error) => flow_read_error(error),
+    }
+}
+
+/// 解析 `plane`：缺省 `internet`（历史口径），`all` = 不过滤。
+///
+/// 为什么缺省不是 `all`：这个端点从上线起就只回「一端是公网」的记录，
+/// 全流量面是后来才入库的新数据 —— 默认改口径会让所有老调用方在无感知的情况下变了语义。
+fn plane_filter(raw: Option<&str>) -> Result<Option<FlowPlane>, &'static str> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok(Some(FlowPlane::Internet)),
+        Some("all") => Ok(None),
+        Some(value) => FlowPlane::parse(value)
+            .map(Some)
+            .ok_or("plane must be one of internet/full/all"),
+    }
+}
+
+/// 对端反查没有 `all`：两边都算是把两族字节加在一起，正是接口要避免的事。
+fn plane_peer_filter(raw: Option<&str>) -> Result<FlowPlane, &'static str> {
+    match plane_filter(raw)? {
+        Some(plane) => Ok(plane),
+        None => Err("plane must be internet or full for peer lookups"),
     }
 }
 
