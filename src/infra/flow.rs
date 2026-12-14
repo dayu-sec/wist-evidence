@@ -39,10 +39,10 @@ pub struct FlowWriteOutcome {
     pub partitions: usize,
 }
 
-/// 看板用的存储基线：库里的行数 + 最后一次入库时间。
+/// 看板用的存储基线：累计写入条数 + 最后一次入库时间。
 ///
-/// 只在每个租户的**第一次读**时算一次（`count(*)` 在百万级分区表上不便宜），
-/// 之后靠进程内计数器；流记录是窗口聚合值，重发是覆盖，所以行数增长慢于写入次数。
+/// PG 实现落在小表 `flow_ingest_state`（写入累加、读取按租户主键 O(1)），
+/// 不再扫分区表；内存实现按现有行现场统计（只给测试用）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FlowStoreStats {
     pub total: u64,
@@ -61,7 +61,7 @@ pub trait FlowStore: Send + Sync {
         records: &[FlowRecordIn],
     ) -> Result<FlowWriteOutcome, FlowError>;
 
-    /// 库里的行数 + 最后一次入库时间（看板基线用，**只在进程首次读时调**）。
+    /// 累计写入条数 + 最后一次入库时间（看板用）。PG 实现 O(1)，不扫分区表。
     async fn stats(&self, tenant_id: &str) -> Result<FlowStoreStats, FlowError>;
 
     /// 时间倒序查询（`cursor` 是**不透明**字符串，P0 实现成十进制 offset）。
@@ -735,6 +735,22 @@ mod pg {
                     .map_err(|err| FlowError::Backend(format!("upsert {table}: {err}")))?;
             }
 
+            let accepted = i64::try_from(records.len()).unwrap_or(i64::MAX);
+            if accepted > 0 {
+                sqlx::query(
+                    "insert into flow_ingest_state (tenant_id, total, last_at) \
+                     values ($1, $2, now()) \
+                     on conflict (tenant_id) do update set \
+                       total = flow_ingest_state.total + excluded.total, \
+                       last_at = greatest(flow_ingest_state.last_at, excluded.last_at)",
+                )
+                .bind(tenant_id)
+                .bind(accepted)
+                .execute(&self.pool)
+                .await
+                .map_err(|err| FlowError::Backend(format!("update flow ingest state: {err}")))?;
+            }
+
             Ok(FlowWriteOutcome {
                 accepted: records.len(),
                 partitions,
@@ -742,19 +758,14 @@ mod pg {
         }
 
         async fn stats(&self, tenant_id: &str) -> Result<FlowStoreStats, FlowError> {
-            // `count(*)` 走 `(tenant_id, window_start)` 分区索引；调用方保证只在
-            // 每个租户的第一次读时走到这里（之后都是进程内原子量）。
-            let (total, last_at): (i64, Option<DateTime<Utc>>) = sqlx::query_as(
-                "select count(*)::bigint, max(ingested_at) from (\
-                   select ingested_at from flow_window where tenant_id = $1 \
-                   union all \
-                   select ingested_at from flow_nic_window where tenant_id = $1\
-                 ) t",
-            )
-            .bind(tenant_id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|err| FlowError::Backend(format!("stats flow windows: {err}")))?;
+            // 计数在写入路径累加并落在小表里，这里只按主键取一行（O(1)）。
+            let row: Option<(i64, Option<DateTime<Utc>>)> =
+                sqlx::query_as("select total, last_at from flow_ingest_state where tenant_id = $1")
+                    .bind(tenant_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|err| FlowError::Backend(format!("stats flow ingest state: {err}")))?;
+            let (total, last_at) = row.unwrap_or((0, None));
             Ok(FlowStoreStats {
                 total: total.max(0) as u64,
                 last_at_ms: last_at.map(|at| at.timestamp_millis()),

@@ -706,7 +706,7 @@ async fn bytes_gt_drops_small_windows() {
 
 /// `/internal/flows/stats`：看板要的是「库里有多少 + 最后一次什么时候」。
 ///
-/// 一次 `count(*)` 对齐基线后走进程内计数（见 `FlowStore::stats`）：这里验形状、
+/// 累计计数由 `FlowStore::stats` 给出（PG 落小表、读取 O(1)）：这里验形状、
 /// 租户闸，以及「窗口计数不提供」这件事（`received` 恒 null，页面按这一路没有累计口径处理）。
 #[tokio::test]
 async fn flow_stats_reports_seeded_total_and_refuses_other_tenants() {

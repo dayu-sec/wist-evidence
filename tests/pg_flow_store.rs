@@ -113,6 +113,53 @@ async fn partitions_are_created_on_demand_and_resends_overwrite() {
         .expect("other tenant");
 }
 
+/// `/internal/flows/stats` 的基线：写入路径累加到 `flow_ingest_state`，读取按主键 O(1)。
+///
+/// 这条真机测试同时验证迁移 `0006` 建表与写入/读取口径一致（两个平面都累加）。
+#[tokio::test]
+#[ignore = "需要真 PG：设置 EVIDENCE_TEST_PG_URL"]
+async fn flow_stats_are_persisted_without_scanning_partitions() {
+    let Some(url) = database_url() else {
+        eprintln!("skip: EVIDENCE_TEST_PG_URL not set");
+        return;
+    };
+
+    let index = wist_evidence::infra::PgIndex::connect(&url)
+        .await
+        .expect("connect");
+    index.migrate().await.expect("migrate");
+    let store = PgFlowStore::from_pool(index.pool().clone());
+    let tenant = format!(
+        "c-stats-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    );
+
+    let empty = store.stats(&tenant).await.expect("empty stats");
+    assert_eq!(empty.total, 0);
+    assert!(empty.last_at_ms.is_none());
+
+    let internet = vec![record(1_789_470_120, "443"), record(1_789_470_180, "80")];
+    store
+        .insert_batch(&tenant, &internet)
+        .await
+        .expect("internet insert");
+    let stats = store.stats(&tenant).await.expect("stats after internet");
+    assert_eq!(stats.total, 2);
+    assert!(stats.last_at_ms.is_some());
+
+    let mut overlay = record(1_789_470_240, "443");
+    overlay.record_schema = RECORD_SCHEMA_NIC_V1.to_string();
+    store
+        .insert_batch(&tenant, &[overlay])
+        .await
+        .expect("nic insert");
+    let stats = store.stats(&tenant).await.expect("stats after nic");
+    assert_eq!(stats.total, 3, "两个面都累加到同一租户计数");
+}
+
 /// 两个面在**同一窗口、同一五元组**上必须各存一行（唯一键含 `plane`）。
 ///
 /// 只有真 PG 能回答：内联唯一约束的键集、`on conflict` 在分区表上的路由、

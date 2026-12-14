@@ -132,8 +132,6 @@ pub struct EvidenceService {
     probe: Option<Arc<RwLock<ProbeStatus>>>,
     /// 看板用的写入计数（累计 + 最后一次），读取是 O(1)。
     ingest: Arc<IngestCounter>,
-    /// 流记录的入库计数：与证据分开，两条通道的「有没有在进来」不能混。
-    flow_ingest: Arc<IngestCounter>,
 }
 
 /// 一个租户的写入计数。
@@ -275,7 +273,6 @@ impl EvidenceService {
             max_body_bytes,
             probe: None,
             ingest: Arc::new(IngestCounter::default()),
-            flow_ingest: Arc::new(IngestCounter::default()),
         }
     }
 
@@ -541,10 +538,10 @@ impl EvidenceService {
         Ok(IngestTotals { total, last_at_ms })
     }
 
-    /// 流记录的入库计数（看板用）：与证据分开一条通道。
+    /// 流记录的累计入库计数（看板用）：与证据分开一条通道。
     ///
-    /// `total` 的基线是库里现有行数（`flow_window` 是窗口聚合表，重发是同键覆盖），
-    /// 之后每次写成功按 `accepted` 累加 —— 它回答「有没有在进来」，不是财务对账。
+    /// 基线由 FlowStore 给出：PG 实现读取写入时维护的小表（O(1)），
+    /// 内存实现按现有行统计；请求路径不再扫分区表。
     pub async fn flow_ingest_totals(
         &self,
         principal: &ReadPrincipal,
@@ -558,25 +555,17 @@ impl EvidenceService {
         {
             return Err(ReadError::NotFound);
         }
-        if !self.flow_ingest.is_seeded(tenant_id) {
-            let baseline = match self.backends.flows_for(tenant_id) {
-                Some(store) => store
-                    .stats(tenant_id)
-                    .await
-                    .map_err(|err| ReadError::Backend(err.to_string()))?,
-                None => FlowStoreStats::default(),
-            };
-            self.flow_ingest
-                .seed(tenant_id, baseline.total, baseline.last_at_ms);
-        }
-        let (total, last_at_ms) = self.flow_ingest.snapshot(tenant_id);
-        Ok(IngestTotals { total, last_at_ms })
-    }
-
-    /// 流记录批量写成功后记一笔（按实际写入行数）。
-    pub fn record_flow_ingest(&self, tenant_id: &str, accepted: usize) {
-        self.flow_ingest
-            .record_many(tenant_id, accepted as u64, Utc::now());
+        let baseline = match self.backends.flows_for(tenant_id) {
+            Some(store) => store
+                .stats(tenant_id)
+                .await
+                .map_err(|err| ReadError::Backend(err.to_string()))?,
+            None => FlowStoreStats::default(),
+        };
+        Ok(IngestTotals {
+            total: baseline.total,
+            last_at_ms: baseline.last_at_ms,
+        })
     }
 
     /// 某租户在 `window` 里的落库条数与最后一条时间（看板「窗口内」那一栏用）。
