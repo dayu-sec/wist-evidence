@@ -68,6 +68,32 @@ pub const MAX_QUERY_LIMIT: usize = 5000;
 /// 一次查询允许的最长时间范围：31 天（与设计稿 §7 一致）。
 pub const MAX_QUERY_RANGE_SECONDS: i64 = 31 * 24 * 3600;
 
+/// 聚合视图默认 / 最多返回的边数（Top-N）。
+pub const DEFAULT_AGGREGATE_LIMIT: usize = 200;
+pub const MAX_AGGREGATE_LIMIT: usize = 500;
+/// 时间桶的最小 / 最大秒数，以及单次响应允许的最大桶数。
+pub const MIN_BUCKET_SECONDS: i64 = 60;
+pub const MAX_BUCKET_SECONDS: i64 = 86_400;
+pub const MAX_BUCKET_COUNT: i64 = 1000;
+
+/// 端口筛选：采集侧把端口存成十进制文本（ICMP 固定 `"0"`）。
+///
+/// 只认纯 ASCII 数字：`parse::<u16>()` 会接受 `+80`，但那不是合法端口文本，
+/// 拿去和库里的 `"80"` 做等值比较也永远不会命中。
+pub fn valid_port(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.parse::<u16>().is_ok()
+}
+
+/// 把校验过的端口文本规范成十进制（`"0443"` → `"443"`），与采集侧写法对齐。
+pub fn canonical_port(value: &str) -> Option<String> {
+    if !valid_port(value) {
+        return None;
+    }
+    value.parse::<u16>().ok().map(|port| port.to_string())
+}
+
 /// 一次写入最多接受多少条记录。与 agentd 的单拍上限（4096）一致：
 /// 超过这个数说明调用方没按批切，直接拒（**不截断** —— 静默截断是最坏的失败形状）。
 pub const MAX_RECORDS_PER_WRITE: usize = 4096;
@@ -220,6 +246,10 @@ pub struct FlowQuery {
     pub exclude: Vec<String>,
     /// 字节下限（**严格大于**）：滤掉小流量窗口（`None` = 不过滤）。
     pub bytes_gt: Option<u64>,
+    /// 端口：源或宿任一侧命中（`None` = 不过滤）。
+    pub port: Option<String>,
+    /// 对端端口：出站看 `dstport`、入站看 `srcport`（与聚合边的口径一致）。
+    pub peer_port: Option<String>,
     /// 只看某个观测面。`None` = 不过滤（两个平面都返回）——
     /// 接口层的默认值是 `internet`（保持历史口径），显式 `plane=all` 才会拿到 `None`。
     pub plane: Option<FlowPlane>,
@@ -271,6 +301,88 @@ pub struct FlowPeerRow {
     pub bytes_in: i64,
     pub flows_out: i64,
     pub bytes_out: i64,
+}
+
+/// 聚合视图的筛选条件：**必须指定单个平面**（两个面不得混算）。
+#[derive(Debug, Clone)]
+pub struct FlowAggregateQuery {
+    pub host_id: Option<String>,
+    pub peer: Option<String>,
+    pub direction: Option<String>,
+    pub protocol: Option<String>,
+    /// 端口：源或宿任一侧命中。
+    pub port: Option<String>,
+    /// 对端端口：出站看 `dstport`、入站看 `srcport`。
+    pub peer_port: Option<String>,
+    pub since: DateTime<Utc>,
+    /// 半开区间上界（`window_start < until`）。
+    pub until: DateTime<Utc>,
+    pub exclude: Vec<String>,
+    pub plane: FlowPlane,
+    /// 边总字节（in + out）下限：低于它的边不算进返回列表，只计入 `hidden_edges`。
+    /// 阈值只影响「返回哪些边」，不在入库层丢数据。
+    pub min_bytes: u64,
+    pub limit: usize,
+    /// 时间桶宽度（秒）。
+    pub bucket_seconds: i64,
+}
+
+/// 图上的一条边：一台主机与一个对端（协议 + 对端端口）的聚合。
+///
+/// `in` / `out` 是**相对被观测网卡**的方向，不是「谁发起」：v1 无法区分主动外联的回包。
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowEdgeRow {
+    pub host_id: String,
+    pub host_name: Option<String>,
+    pub peer_addr: String,
+    pub protocol: String,
+    /// 对端端口（出站看 dstport、入站看 srcport）；ICMP 固定 `"0"`。
+    pub peer_port: String,
+    pub bytes_in: i64,
+    pub bytes_out: i64,
+    pub packets_in: i64,
+    pub packets_out: i64,
+    pub windows_in: i64,
+    pub windows_out: i64,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    /// v2 预留（`local` / `remote` / `unknown`）；v1 恒为 `unknown`。
+    pub initiator: String,
+}
+
+/// 时间线的一个桶。
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowBucketRow {
+    pub start: DateTime<Utc>,
+    pub bytes_in: i64,
+    pub bytes_out: i64,
+    pub packets_in: i64,
+    pub packets_out: i64,
+    pub windows: i64,
+    /// 这个桶里出现过的不同对端地址数。
+    pub peers: i64,
+}
+
+/// 覆盖标记：被截断 / 不完整的窗口数（计数偏低或只覆盖一部分）。
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowCoverage {
+    pub truncated_windows: i64,
+    pub partial_windows: i64,
+}
+
+/// 聚合视图响应：Top-N 边 + 时间线 + 隐藏/截断说明。
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowAggregatePage {
+    pub plane: String,
+    /// 满足筛选的分组总数（阈值与 Top-N 之前）。
+    pub total_edges: i64,
+    /// 因 `min_bytes` 被隐藏的边数。
+    pub hidden_edges: i64,
+    /// 达到阈值的边是否超过 `limit`（只返回了前 `limit` 条）。
+    pub truncated: bool,
+    pub edges: Vec<FlowEdgeRow>,
+    pub buckets: Vec<FlowBucketRow>,
+    pub coverage: FlowCoverage,
 }
 
 #[cfg(test)]
@@ -355,6 +467,20 @@ mod tests {
         zero.window_seconds = 0;
         zero.end = zero.start;
         assert_eq!(zero.validate(), Err("window_length_mismatch"));
+    }
+
+    #[test]
+    fn port_filters_only_accept_canonical_decimal_u16() {
+        assert!(valid_port("0"));
+        assert!(valid_port("443"));
+        assert!(valid_port("65535"));
+        assert!(!valid_port(""));
+        assert!(!valid_port("65536"));
+        assert!(!valid_port("+80"));
+        assert!(!valid_port("-1"));
+        assert!(!valid_port("44 3"));
+        assert_eq!(canonical_port("0443").as_deref(), Some("443"));
+        assert_eq!(canonical_port("+80"), None);
     }
 
     #[test]

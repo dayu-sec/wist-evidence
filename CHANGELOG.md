@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 0.8.0 · 2026-12-17
+
+### 新增（流量拓扑聚合查询）
+
+- 新增 `GET /internal/flows/aggregate`：按 `(host_id, peer_addr, protocol, peer_port)` 聚合
+  `in` / `out` 字节、包数、窗口数与首末出现时间，返回按总字节排序的 Top-N 边、时间桶与覆盖标记；
+  供 field-web 流量拓扑图使用（单平面 `internet` / `full`，两个面不相加）。
+- `min_bytes` 按边总字节隐藏低于阈值的小流量边（数量计入 `hidden_edges`，不丢数据，可展开）；
+  `limit` 默认 200、最大 500；`bucket_seconds` 60..86400 且单次最多 1000 桶。
+- `GET /internal/flows` 与 `GET /internal/flows/aggregate` 新增 `port`（源或宿任一侧命中）与
+  `peer_port`（出站看 `dstport`、入站看 `srcport`）筛选，用于边下钻到明细窗口。
+
 ## 0.7.1 · 2026-12-14
 
 ### 修复（流记录累计计数不再扫分区表）

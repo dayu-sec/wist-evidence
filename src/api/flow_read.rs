@@ -18,7 +18,11 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 
-use crate::domain::flow::{DEFAULT_QUERY_LIMIT, FlowPlane, FlowQuery, MAX_QUERY_RANGE_SECONDS};
+use crate::domain::flow::{
+    DEFAULT_AGGREGATE_LIMIT, DEFAULT_QUERY_LIMIT, FlowAggregateQuery, FlowPlane, FlowQuery,
+    MAX_BUCKET_COUNT, MAX_BUCKET_SECONDS, MAX_QUERY_RANGE_SECONDS, MIN_BUCKET_SECONDS,
+    canonical_port,
+};
 use crate::service::ReadError;
 
 use super::ReadState;
@@ -48,6 +52,12 @@ pub struct FlowQueryParams {
     /// 字节下限：只返回 `bytes` **严格大于**该值的行（非负整数）。
     #[serde(default)]
     pub bytes_gt: Option<String>,
+    /// 端口：源或宿任一侧命中。
+    #[serde(default)]
+    pub port: Option<String>,
+    /// 对端端口：出站看 dstport、入站看 srcport。
+    #[serde(default)]
+    pub peer_port: Option<String>,
     /// 观测面：`internet`（默认，历史口径）/ `full` / `all`。
     ///
     /// 默认是 `internet` —— 这个端点一直只回「一端是公网」的记录，
@@ -105,53 +115,37 @@ pub async fn list_flows(
         Ok(range) => range,
         Err(message) => return bad_request("flow_query_invalid", &message),
     };
-    let direction = match params.direction.filter(|value| !value.is_empty()) {
-        Some(value) if value != "in" && value != "out" => {
-            return bad_request("flow_query_invalid", "direction must be in or out");
-        }
-        other => other,
+    let direction = match parse_direction(params.direction) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
     };
-    let protocol = match params.protocol.filter(|value| !value.is_empty()) {
-        Some(value) if !matches!(value.as_str(), "1" | "6" | "17" | "58") => {
-            return bad_request("flow_query_invalid", "protocol must be one of 1/6/17/58");
-        }
-        other => other,
+    let protocol = match parse_protocol(params.protocol) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
     };
-    let peer = match params.peer.filter(|value| !value.is_empty()) {
-        Some(value) => {
-            // **只校验、不改写**：库里存的是采集侧写入的原始文本，读侧若把它规范成
-            // 另一种写法（IPv6 大小写 / 前导零），等值比较就会无缘无故不命中。
-            if value.parse::<IpAddr>().is_err() {
-                return bad_request("flow_query_invalid", "peer must be an IP address");
-            }
-            Some(value)
-        }
-        None => None,
+    let peer = match parse_peer(params.peer) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
     };
-    // 排除地址：逗号分隔、逐项校验，**不改写**（与 `peer` 同一条纪律）。
-    let mut exclude = Vec::new();
-    if let Some(raw) = params.exclude.filter(|value| !value.is_empty()) {
-        for item in raw.split(',') {
-            let item = item.trim();
-            if item.is_empty() {
-                continue;
-            }
-            if item.parse::<IpAddr>().is_err() {
-                return bad_request(
-                    "flow_query_invalid",
-                    "exclude must be comma-separated IP addresses",
-                );
-            }
-            exclude.push(item.to_string());
-        }
-    }
+    let exclude = match parse_exclude(params.exclude) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let port = match parse_port(params.port) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let peer_port = match parse_port(params.peer_port) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
     // 字节下限：非负整数，**严格大于**。`0` 等同不过滤（保留它，UI 不必特判）。
     // 先 trim 再校验：查询串里的前导 / 尾随空白不该变成 400（与 `exclude` 逐项 trim 同口径）。
     let bytes_gt = match params
         .bytes_gt
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .filter(|v| !v.is_empty())
     {
         Some(raw) => match raw.parse::<u64>() {
             Ok(value) => Some(value),
@@ -173,6 +167,8 @@ pub async fn list_flows(
         until,
         exclude,
         bytes_gt,
+        port,
+        peer_port,
         plane: match plane_filter(params.plane.as_deref()) {
             Ok(plane) => plane,
             Err(message) => return bad_request("flow_query_invalid", message),
@@ -187,6 +183,160 @@ pub async fn list_flows(
             params.limit.unwrap_or(DEFAULT_QUERY_LIMIT),
             params.cursor.as_deref(),
         )
+        .await
+    {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => flow_read_error(error),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AggregateQueryParams {
+    #[serde(default)]
+    pub tenant: Option<String>,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    #[serde(default)]
+    pub peer: Option<String>,
+    #[serde(default)]
+    pub direction: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub port: Option<String>,
+    #[serde(default)]
+    pub peer_port: Option<String>,
+    #[serde(default)]
+    pub exclude: Option<String>,
+    /// 观测面：`internet`（默认）/ `full`。**不接受 `all`**（两面不得混算）。
+    #[serde(default)]
+    pub plane: Option<String>,
+    #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub until: Option<String>,
+    /// 边总字节（in+out）下限；低于它的边计入 `hidden_edges`。
+    #[serde(default)]
+    pub min_bytes: Option<String>,
+    /// Top-N 上限，缺省 200，最大 500。
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// 时间桶宽度（秒），缺省 300；范围 60..86400，且桶数不超过 1000。
+    #[serde(default)]
+    pub bucket_seconds: Option<String>,
+}
+
+/// `GET /internal/flows/aggregate`：流量拓扑的聚合视图（Top-N 边 + 时间桶）。
+pub async fn aggregate_flows(
+    State(state): State<ReadState>,
+    headers: HeaderMap,
+    Query(params): Query<AggregateQueryParams>,
+) -> Response {
+    let principal = match principal_from_headers(&state, &headers) {
+        Some(principal) => principal,
+        None => return unauthorized(),
+    };
+    let Some(fallback_tenant) = principal.tenant_ids.first().cloned() else {
+        return unauthorized();
+    };
+    let tenant = params
+        .tenant
+        .filter(|value| !value.is_empty())
+        .unwrap_or(fallback_tenant);
+    let (since, until) = match time_range(params.since.as_deref(), params.until.as_deref()) {
+        Ok(range) => range,
+        Err(message) => return bad_request("flow_query_invalid", &message),
+    };
+    let direction = match parse_direction(params.direction) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let protocol = match parse_protocol(params.protocol) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let peer = match parse_peer(params.peer) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let exclude = match parse_exclude(params.exclude) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let port = match parse_port(params.port) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let peer_port = match parse_port(params.peer_port) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let min_bytes = match params
+        .min_bytes
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(value) => value,
+            Err(_) => {
+                return bad_request(
+                    "flow_query_invalid",
+                    "min_bytes must be a non-negative integer",
+                );
+            }
+        },
+        None => 0,
+    };
+    let bucket_seconds = match params
+        .bucket_seconds
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(value) if (MIN_BUCKET_SECONDS..=MAX_BUCKET_SECONDS).contains(&value) => value,
+            _ => {
+                return bad_request(
+                    "flow_query_invalid",
+                    "bucket_seconds must be between 60 and 86400",
+                );
+            }
+        },
+        None => 300,
+    };
+    let range_seconds = (until - since).num_seconds();
+    let bucket_count = (range_seconds + bucket_seconds - 1) / bucket_seconds;
+    if bucket_count > MAX_BUCKET_COUNT {
+        return bad_request(
+            "flow_query_invalid",
+            &format!(
+                "time range needs more than {MAX_BUCKET_COUNT} buckets; increase bucket_seconds"
+            ),
+        );
+    }
+    let plane = match plane_single_filter(params.plane.as_deref()) {
+        Ok(plane) => plane,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let query = FlowAggregateQuery {
+        host_id: params.host_id.filter(|value| !value.is_empty()),
+        peer,
+        direction,
+        protocol,
+        port,
+        peer_port,
+        since,
+        until,
+        exclude,
+        plane,
+        min_bytes,
+        limit: params.limit.unwrap_or(DEFAULT_AGGREGATE_LIMIT),
+        bucket_seconds,
+    };
+    match state
+        .service
+        .flow_aggregate(&principal, &tenant, &query)
         .await
     {
         Ok(page) => Json(page).into_response(),
@@ -268,6 +418,75 @@ fn plane_peer_filter(raw: Option<&str>) -> Result<FlowPlane, &'static str> {
     match plane_filter(raw)? {
         Some(plane) => Ok(plane),
         None => Err("plane must be internet or full for peer lookups"),
+    }
+}
+
+/// 聚合视图也没有 `all`：两个面不得混算。
+fn plane_single_filter(raw: Option<&str>) -> Result<FlowPlane, &'static str> {
+    match plane_filter(raw)? {
+        Some(plane) => Ok(plane),
+        None => Err("plane must be internet or full for aggregated views"),
+    }
+}
+
+fn parse_direction(raw: Option<String>) -> Result<Option<String>, &'static str> {
+    match raw.filter(|value| !value.is_empty()) {
+        Some(value) if value != "in" && value != "out" => Err("direction must be in or out"),
+        other => Ok(other),
+    }
+}
+
+fn parse_protocol(raw: Option<String>) -> Result<Option<String>, &'static str> {
+    match raw.filter(|value| !value.is_empty()) {
+        Some(value) if !matches!(value.as_str(), "1" | "6" | "17" | "58") => {
+            Err("protocol must be one of 1/6/17/58")
+        }
+        other => Ok(other),
+    }
+}
+
+fn parse_peer(raw: Option<String>) -> Result<Option<String>, &'static str> {
+    match raw.filter(|value| !value.is_empty()) {
+        Some(value) => {
+            // **只校验、不改写**：库里存的是采集侧写入的原始文本，读侧若把它规范成
+            // 另一种写法（IPv6 大小写 / 前导零），等值比较就会无缘无故不命中。
+            if value.parse::<IpAddr>().is_err() {
+                return Err("peer must be an IP address");
+            }
+            Ok(Some(value))
+        }
+        None => Ok(None),
+    }
+}
+
+/// 排除地址：逗号分隔、逐项校验，**不改写**（与 `peer` 同一条纪律）。
+fn parse_exclude(raw: Option<String>) -> Result<Vec<String>, &'static str> {
+    let mut exclude = Vec::new();
+    if let Some(raw) = raw.filter(|value| !value.is_empty()) {
+        for item in raw.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if item.parse::<IpAddr>().is_err() {
+                return Err("exclude must be comma-separated IP addresses");
+            }
+            exclude.push(item.to_string());
+        }
+    }
+    Ok(exclude)
+}
+
+fn parse_port(raw: Option<String>) -> Result<Option<String>, &'static str> {
+    match raw.filter(|value| !value.is_empty()) {
+        Some(value) => {
+            let value = value.trim();
+            match canonical_port(value) {
+                Some(port) => Ok(Some(port)),
+                None => Err("port must be an integer between 0 and 65535"),
+            }
+        }
+        None => Ok(None),
     }
 }
 

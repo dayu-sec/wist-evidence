@@ -9,13 +9,16 @@
 //! 3. **失败只有一种**：后端错。字段级的错在 [`FlowRecordIn::validate`] 就挡住了，
 //!    到这里再报"某条不合法"说明校验漏了一步，按后端错处理更诚实。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::domain::flow::{FlowPeerRow, FlowPlane, FlowQuery, FlowRecordIn, FlowRow};
+use crate::domain::flow::{
+    FlowAggregatePage, FlowAggregateQuery, FlowBucketRow, FlowCoverage, FlowEdgeRow, FlowPeerRow,
+    FlowPlane, FlowQuery, FlowRecordIn, FlowRow,
+};
 
 #[derive(Debug)]
 pub enum FlowError {
@@ -86,6 +89,15 @@ pub trait FlowStore: Send + Sync {
         until: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<FlowPeerRow>, FlowError>;
+
+    /// 服务端聚合：按 `(host_id, peer_addr, protocol, peer_port)` 汇总边 + 时间桶。
+    ///
+    /// `plane` 必填（单面），不做跨面合并。
+    async fn aggregate(
+        &self,
+        tenant_id: &str,
+        query: &FlowAggregateQuery,
+    ) -> Result<FlowAggregatePage, FlowError>;
 }
 
 /// 未知 `record_schema` 不得进存储：接口层已经挡过（[`FlowRecordIn::validate`]），
@@ -98,6 +110,54 @@ fn reject_unknown_schemas(records: &[FlowRecordIn]) -> Result<(), FlowError> {
         ))),
         None => Ok(()),
     }
+}
+
+/// 端口筛选：源或宿任一侧命中。
+fn port_matches(record: &FlowRecordIn, port: &str) -> bool {
+    record.srcport == port || record.dstport == port
+}
+
+/// 对端端口：出站看 `dstport`、入站看 `srcport`（与聚合边的分组口径一致）。
+fn peer_port_matches(record: &FlowRecordIn, port: &str) -> bool {
+    if record.direction == "out" {
+        record.dstport == port
+    } else {
+        record.srcport == port
+    }
+}
+
+fn timestamp_or_epoch(seconds: i64) -> DateTime<Utc> {
+    DateTime::<Utc>::from_timestamp(seconds, 0)
+        .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"))
+}
+
+/// 一条边在内存里的累加器（只测试用）。
+#[derive(Default)]
+struct EdgeAccum {
+    host_id: String,
+    host_name: Option<String>,
+    peer_addr: String,
+    protocol: String,
+    peer_port: String,
+    bytes_in: i64,
+    bytes_out: i64,
+    packets_in: i64,
+    packets_out: i64,
+    windows_in: i64,
+    windows_out: i64,
+    first_seen: i64,
+    last_seen: i64,
+}
+
+/// 一个时间桶在内存里的累加器。
+#[derive(Default)]
+struct BucketAccum {
+    bytes_in: i64,
+    bytes_out: i64,
+    packets_in: i64,
+    packets_out: i64,
+    windows: i64,
+    peers: BTreeSet<String>,
 }
 
 // ── 内存实现（测试 / 未编 pg 的部署） ─────────────────────────────────────────
@@ -223,6 +283,18 @@ impl FlowStore for MemoryFlowStore {
                     .is_none_or(|peer| record.srcaddr == peer || record.dstaddr == peer)
             })
             .filter(|record| {
+                filter
+                    .port
+                    .as_deref()
+                    .is_none_or(|port| port_matches(record, port))
+            })
+            .filter(|record| {
+                filter
+                    .peer_port
+                    .as_deref()
+                    .is_none_or(|port| peer_port_matches(record, port))
+            })
+            .filter(|record| {
                 !filter
                     .exclude
                     .iter()
@@ -314,6 +386,205 @@ impl FlowStore for MemoryFlowStore {
         rows.truncate(limit);
         Ok(rows)
     }
+
+    async fn aggregate(
+        &self,
+        tenant_id: &str,
+        query: &FlowAggregateQuery,
+    ) -> Result<FlowAggregatePage, FlowError> {
+        let prefix = format!("{tenant_id}|");
+        let rows = self.rows.lock().expect("flow store poisoned");
+        let bucket_seconds = if query.bucket_seconds <= 0 {
+            60
+        } else {
+            query.bucket_seconds
+        };
+        let mut edges: BTreeMap<(String, String, String, String), EdgeAccum> = BTreeMap::new();
+        let mut buckets: BTreeMap<i64, BucketAccum> = BTreeMap::new();
+        let mut coverage = FlowCoverage {
+            truncated_windows: 0,
+            partial_windows: 0,
+        };
+        for record in rows
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, record)| record)
+        {
+            if record.plane() != Some(query.plane) {
+                continue;
+            }
+            if record.start < query.since.timestamp() || record.start >= query.until.timestamp() {
+                continue;
+            }
+            if query
+                .host_id
+                .as_deref()
+                .is_some_and(|host| record.host_id != host)
+            {
+                continue;
+            }
+            if query
+                .direction
+                .as_deref()
+                .is_some_and(|direction| record.direction != direction)
+            {
+                continue;
+            }
+            if query
+                .protocol
+                .as_deref()
+                .is_some_and(|protocol| record.protocol != protocol)
+            {
+                continue;
+            }
+            if query
+                .peer
+                .as_deref()
+                .is_some_and(|peer| record.srcaddr != peer && record.dstaddr != peer)
+            {
+                continue;
+            }
+            if query
+                .exclude
+                .iter()
+                .any(|addr| record.srcaddr == *addr || record.dstaddr == *addr)
+            {
+                continue;
+            }
+            if query
+                .port
+                .as_deref()
+                .is_some_and(|port| !port_matches(record, port))
+            {
+                continue;
+            }
+            if query
+                .peer_port
+                .as_deref()
+                .is_some_and(|port| !peer_port_matches(record, port))
+            {
+                continue;
+            }
+
+            if record.truncated {
+                coverage.truncated_windows += 1;
+            }
+            if record.partial.unwrap_or(false) {
+                coverage.partial_windows += 1;
+            }
+
+            let (peer_addr, peer_port) = if record.direction == "out" {
+                (record.dstaddr.clone(), record.dstport.clone())
+            } else {
+                (record.srcaddr.clone(), record.srcport.clone())
+            };
+            let key = (
+                record.host_id.clone(),
+                peer_addr.clone(),
+                record.protocol.clone(),
+                peer_port.clone(),
+            );
+            let edge = edges.entry(key).or_insert_with(|| EdgeAccum {
+                host_id: record.host_id.clone(),
+                host_name: None,
+                peer_addr: peer_addr.clone(),
+                protocol: record.protocol.clone(),
+                peer_port: peer_port.clone(),
+                first_seen: record.start,
+                last_seen: record.start,
+                ..EdgeAccum::default()
+            });
+            // 与 PG 的 `max(host_name)` 同口径。
+            edge.host_name = std::cmp::max(edge.host_name.take(), record.host_name.clone());
+            edge.first_seen = edge.first_seen.min(record.start);
+            edge.last_seen = edge.last_seen.max(record.start);
+            // 与 `FlowRecordIn::to_row` 同一条饱和纪律：极端 u64 不能回绕成负数。
+            let bytes = i64::try_from(record.bytes).unwrap_or(i64::MAX);
+            let packets = i64::try_from(record.packets).unwrap_or(i64::MAX);
+            if record.direction == "out" {
+                edge.bytes_out = edge.bytes_out.saturating_add(bytes);
+                edge.packets_out = edge.packets_out.saturating_add(packets);
+                edge.windows_out += 1;
+            } else {
+                edge.bytes_in = edge.bytes_in.saturating_add(bytes);
+                edge.packets_in = edge.packets_in.saturating_add(packets);
+                edge.windows_in += 1;
+            }
+
+            let bucket_start = record.start.div_euclid(bucket_seconds) * bucket_seconds;
+            let bucket = buckets.entry(bucket_start).or_default();
+            bucket.windows += 1;
+            bucket.peers.insert(peer_addr);
+            if record.direction == "out" {
+                bucket.bytes_out = bucket.bytes_out.saturating_add(bytes);
+                bucket.packets_out = bucket.packets_out.saturating_add(packets);
+            } else {
+                bucket.bytes_in = bucket.bytes_in.saturating_add(bytes);
+                bucket.packets_in = bucket.packets_in.saturating_add(packets);
+            }
+        }
+
+        let threshold = i64::try_from(query.min_bytes).unwrap_or(i64::MAX);
+        let mut edge_rows: Vec<FlowEdgeRow> = edges
+            .into_values()
+            .map(|edge| FlowEdgeRow {
+                host_id: edge.host_id,
+                host_name: edge.host_name,
+                peer_addr: edge.peer_addr,
+                protocol: edge.protocol,
+                peer_port: edge.peer_port,
+                bytes_in: edge.bytes_in,
+                bytes_out: edge.bytes_out,
+                packets_in: edge.packets_in,
+                packets_out: edge.packets_out,
+                windows_in: edge.windows_in,
+                windows_out: edge.windows_out,
+                first_seen: timestamp_or_epoch(edge.first_seen),
+                last_seen: timestamp_or_epoch(edge.last_seen),
+                initiator: "unknown".to_string(),
+            })
+            .collect();
+        let total_bytes = |edge: &FlowEdgeRow| edge.bytes_in.saturating_add(edge.bytes_out);
+        edge_rows.sort_by(|left, right| {
+            total_bytes(right)
+                .cmp(&total_bytes(left))
+                .then_with(|| left.host_id.cmp(&right.host_id))
+                .then_with(|| left.peer_addr.cmp(&right.peer_addr))
+                .then_with(|| left.protocol.cmp(&right.protocol))
+                .then_with(|| left.peer_port.cmp(&right.peer_port))
+        });
+        let total_edges = edge_rows.len() as i64;
+        let hidden_edges = edge_rows
+            .iter()
+            .filter(|edge| total_bytes(edge) < threshold)
+            .count() as i64;
+        edge_rows.retain(|edge| total_bytes(edge) >= threshold);
+        let truncated = edge_rows.len() > query.limit;
+        edge_rows.truncate(query.limit);
+
+        let bucket_rows: Vec<FlowBucketRow> = buckets
+            .into_iter()
+            .map(|(start, bucket)| FlowBucketRow {
+                start: timestamp_or_epoch(start),
+                bytes_in: bucket.bytes_in,
+                bytes_out: bucket.bytes_out,
+                packets_in: bucket.packets_in,
+                packets_out: bucket.packets_out,
+                windows: bucket.windows,
+                peers: bucket.peers.len() as i64,
+            })
+            .collect();
+
+        Ok(FlowAggregatePage {
+            plane: query.plane.as_str().to_string(),
+            total_edges,
+            hidden_edges,
+            truncated,
+            edges: edge_rows,
+            buckets: bucket_rows,
+            coverage,
+        })
+    }
 }
 
 #[cfg(feature = "pg")]
@@ -330,7 +601,10 @@ mod pg {
     use sqlx::types::Json;
     use sqlx::{PgPool, QueryBuilder};
 
-    use crate::domain::flow::{FlowPeerRow, FlowPlane, FlowQuery, FlowRecordIn, FlowRow};
+    use crate::domain::flow::{
+        FlowAggregatePage, FlowAggregateQuery, FlowBucketRow, FlowCoverage, FlowEdgeRow,
+        FlowPeerRow, FlowPlane, FlowQuery, FlowRecordIn, FlowRow,
+    };
 
     use super::{FlowError, FlowStore, FlowStoreStats, FlowWriteOutcome, reject_unknown_schemas};
 
@@ -364,7 +638,10 @@ mod pg {
              and ($6::text is null or protocol = $6) \
              and ($7::text is null or srcaddr = $7 or dstaddr = $7) \
              and not (srcaddr = any($10::text[]) or dstaddr = any($10::text[])) \
-             and ($11::bigint is null or bytes > $11)";
+             and ($11::bigint is null or bytes > $11) \
+             and ($12::text is null or srcport = $12 or dstport = $12) \
+             and ($13::text is null or (direction = 'out' and dstport = $13) \
+                  or (direction = 'in' and srcport = $13))";
         const ORDER: &str = "order by window_start desc, host_id, direction, protocol, \
              srcaddr, srcport, dstaddr, dstport limit $8 offset $9";
         match plane {
@@ -527,6 +804,58 @@ mod pg {
         bytes_out: i64,
     }
 
+    #[derive(Debug, sqlx::FromRow)]
+    struct FlowEdgeRowDb {
+        host_id: String,
+        host_name: Option<String>,
+        peer_addr: String,
+        protocol: String,
+        peer_port: String,
+        bytes_in: i64,
+        bytes_out: i64,
+        packets_in: i64,
+        packets_out: i64,
+        windows_in: i64,
+        windows_out: i64,
+        first_seen: DateTime<Utc>,
+        last_seen: DateTime<Utc>,
+    }
+
+    #[derive(Debug, sqlx::FromRow)]
+    struct FlowBucketRowDb {
+        bucket_start: DateTime<Utc>,
+        bytes_in: i64,
+        bytes_out: i64,
+        packets_in: i64,
+        packets_out: i64,
+        windows: i64,
+        peers: i64,
+    }
+
+    #[derive(Debug, sqlx::FromRow)]
+    struct FlowAggregateSummaryDb {
+        total_edges: i64,
+        hidden_edges: i64,
+    }
+
+    #[derive(Debug, sqlx::FromRow)]
+    struct FlowCoverageDb {
+        truncated_windows: i64,
+        partial_windows: i64,
+    }
+
+    /// 聚合查询的公共筛选子句（占位符 $1..$10，两张表同构）。
+    const AGGREGATE_FILTERS: &str = "where tenant_id = $1 \
+         and window_start >= $2 and window_start < $3 \
+         and ($4::text is null or host_id = $4) \
+         and ($5::text is null or direction = $5) \
+         and ($6::text is null or protocol = $6) \
+         and ($7::text is null or srcaddr = $7 or dstaddr = $7) \
+         and not (srcaddr = any($8::text[]) or dstaddr = any($8::text[])) \
+         and ($9::text is null or srcport = $9 or dstport = $9) \
+         and ($10::text is null or (direction = 'out' and dstport = $10) \
+              or (direction = 'in' and srcport = $10))";
+
     impl From<FlowPeerRowDb> for FlowPeerRow {
         fn from(row: FlowPeerRowDb) -> Self {
             Self {
@@ -579,6 +908,8 @@ mod pg {
                             .bytes_gt
                             .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
                     )
+                    .bind(filter.port.as_deref())
+                    .bind(filter.peer_port.as_deref())
                     .fetch_all(&self.pool)
                     .await
                     .map_err(|err| FlowError::Backend(format!("query flow windows: {err}")))?;
@@ -625,6 +956,176 @@ mod pg {
                 .await
                 .map_err(|err| FlowError::Backend(format!("query flow peers: {err}")))?;
             Ok(rows.into_iter().map(FlowPeerRow::from).collect())
+        }
+
+        /// 服务端聚合：单面单表，不跨 `flow_window` / `flow_nic_window`。
+        ///
+        /// 三条查询：分组汇总（总数 / 隐藏数）、Top-N 边、时间桶，外加一条覆盖标记。
+        /// 全部复用 `AGGREGATE_FILTERS`，与列表/对端反查同一口径。
+        async fn aggregate(
+            &self,
+            tenant_id: &str,
+            query: &FlowAggregateQuery,
+        ) -> Result<FlowAggregatePage, FlowError> {
+            let table = table_for(query.plane);
+            let grouped = format!(
+                "select host_id, max(host_name) as host_name, peer_addr, protocol, peer_port, \
+                        coalesce(sum(bytes) filter (where direction = 'in'), 0)::bigint as bytes_in, \
+                        coalesce(sum(bytes) filter (where direction = 'out'), 0)::bigint as bytes_out, \
+                        coalesce(sum(packets) filter (where direction = 'in'), 0)::bigint as packets_in, \
+                        coalesce(sum(packets) filter (where direction = 'out'), 0)::bigint as packets_out, \
+                        count(*) filter (where direction = 'in') as windows_in, \
+                        count(*) filter (where direction = 'out') as windows_out, \
+                        min(window_start) as first_seen, max(window_start) as last_seen \
+                 from ( \
+                   select host_id, host_name, protocol, direction, bytes, packets, window_start, \
+                          case when direction = 'out' then dstaddr else srcaddr end as peer_addr, \
+                          case when direction = 'out' then dstport else srcport end as peer_port \
+                   from {table} {AGGREGATE_FILTERS} \
+                 ) flow \
+                 group by host_id, peer_addr, protocol, peer_port"
+            );
+            let min_bytes = i64::try_from(query.min_bytes).unwrap_or(i64::MAX);
+
+            let summary_sql = format!(
+                "select count(*) as total_edges, \
+                        count(*) filter (where (bytes_in + bytes_out) < $11) as hidden_edges \
+                 from ({grouped}) g"
+            );
+            let summary =
+                sqlx::query_as::<_, FlowAggregateSummaryDb>(sqlx::AssertSqlSafe(summary_sql))
+                    .bind(tenant_id)
+                    .bind(query.since)
+                    .bind(query.until)
+                    .bind(query.host_id.as_deref())
+                    .bind(query.direction.as_deref())
+                    .bind(query.protocol.as_deref())
+                    .bind(query.peer.as_deref())
+                    .bind(query.exclude.clone())
+                    .bind(query.port.as_deref())
+                    .bind(query.peer_port.as_deref())
+                    .bind(min_bytes)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(|err| FlowError::Backend(format!("aggregate flow edges: {err}")))?;
+
+            let edges_sql = format!(
+                "select * from ({grouped}) g \
+                 where (bytes_in + bytes_out) >= $11 \
+                 order by (bytes_in + bytes_out) desc, host_id, peer_addr, protocol, peer_port \
+                 limit $12"
+            );
+            let edges = sqlx::query_as::<_, FlowEdgeRowDb>(sqlx::AssertSqlSafe(edges_sql))
+                .bind(tenant_id)
+                .bind(query.since)
+                .bind(query.until)
+                .bind(query.host_id.as_deref())
+                .bind(query.direction.as_deref())
+                .bind(query.protocol.as_deref())
+                .bind(query.peer.as_deref())
+                .bind(query.exclude.clone())
+                .bind(query.port.as_deref())
+                .bind(query.peer_port.as_deref())
+                .bind(min_bytes)
+                .bind(query.limit as i64)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|err| FlowError::Backend(format!("aggregate flow edges: {err}")))?;
+
+            let buckets_sql = format!(
+                "select to_timestamp( \
+                            ((extract(epoch from window_start)::bigint / $11::bigint) * $11::bigint)::double precision \
+                        ) as bucket_start, \
+                        coalesce(sum(bytes) filter (where direction = 'in'), 0)::bigint as bytes_in, \
+                        coalesce(sum(bytes) filter (where direction = 'out'), 0)::bigint as bytes_out, \
+                        coalesce(sum(packets) filter (where direction = 'in'), 0)::bigint as packets_in, \
+                        coalesce(sum(packets) filter (where direction = 'out'), 0)::bigint as packets_out, \
+                        count(*) as windows, \
+                        count(distinct case when direction = 'out' then dstaddr else srcaddr end) as peers \
+                 from {table} {AGGREGATE_FILTERS} \
+                 group by 1 order by 1"
+            );
+            let buckets = sqlx::query_as::<_, FlowBucketRowDb>(sqlx::AssertSqlSafe(buckets_sql))
+                .bind(tenant_id)
+                .bind(query.since)
+                .bind(query.until)
+                .bind(query.host_id.as_deref())
+                .bind(query.direction.as_deref())
+                .bind(query.protocol.as_deref())
+                .bind(query.peer.as_deref())
+                .bind(query.exclude.clone())
+                .bind(query.port.as_deref())
+                .bind(query.peer_port.as_deref())
+                .bind(query.bucket_seconds.max(1))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|err| FlowError::Backend(format!("aggregate flow buckets: {err}")))?;
+
+            let coverage_sql = format!(
+                "select count(*) filter (where truncated) as truncated_windows, \
+                        count(*) filter (where partial) as partial_windows \
+                 from {table} {AGGREGATE_FILTERS}"
+            );
+            let coverage = sqlx::query_as::<_, FlowCoverageDb>(sqlx::AssertSqlSafe(coverage_sql))
+                .bind(tenant_id)
+                .bind(query.since)
+                .bind(query.until)
+                .bind(query.host_id.as_deref())
+                .bind(query.direction.as_deref())
+                .bind(query.protocol.as_deref())
+                .bind(query.peer.as_deref())
+                .bind(query.exclude.clone())
+                .bind(query.port.as_deref())
+                .bind(query.peer_port.as_deref())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|err| FlowError::Backend(format!("aggregate flow coverage: {err}")))?;
+
+            let total_edges = summary.total_edges;
+            let hidden_edges = summary.hidden_edges;
+            let visible = total_edges - hidden_edges;
+            let truncated = visible > edges.len() as i64;
+            Ok(FlowAggregatePage {
+                plane: query.plane.as_str().to_string(),
+                total_edges,
+                hidden_edges,
+                truncated,
+                edges: edges
+                    .into_iter()
+                    .map(|row| FlowEdgeRow {
+                        host_id: row.host_id,
+                        host_name: row.host_name,
+                        peer_addr: row.peer_addr,
+                        protocol: row.protocol,
+                        peer_port: row.peer_port,
+                        bytes_in: row.bytes_in,
+                        bytes_out: row.bytes_out,
+                        packets_in: row.packets_in,
+                        packets_out: row.packets_out,
+                        windows_in: row.windows_in,
+                        windows_out: row.windows_out,
+                        first_seen: row.first_seen,
+                        last_seen: row.last_seen,
+                        initiator: "unknown".to_string(),
+                    })
+                    .collect(),
+                buckets: buckets
+                    .into_iter()
+                    .map(|row| FlowBucketRow {
+                        start: row.bucket_start,
+                        bytes_in: row.bytes_in,
+                        bytes_out: row.bytes_out,
+                        packets_in: row.packets_in,
+                        packets_out: row.packets_out,
+                        windows: row.windows,
+                        peers: row.peers,
+                    })
+                    .collect(),
+                coverage: FlowCoverage {
+                    truncated_windows: coverage.truncated_windows,
+                    partial_windows: coverage.partial_windows,
+                },
+            })
         }
 
         async fn insert_batch(

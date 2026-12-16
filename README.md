@@ -12,7 +12,7 @@
 |---|---|
 | `POST /internal/evidence` sink 写入（单对象 / 数组、幂等） | ✅ |
 | `POST /internal/flows` 主机流记录批量写入（`flow_window` 天分区、`on conflict` 覆盖） | ✅ |
-| `GET /internal/flows` / `GET /internal/flows/peers` 主机流记录只读查询（租户闸 + 时间窗） | ✅ |
+| `GET /internal/flows` / `GET /internal/flows/peers` / `GET /internal/flows/aggregate` 主机流记录只读查询（租户闸 + 时间窗 + 聚合视图） | ✅ |
 | 索引写入（`(tenant, kind, subject, dedupe_key)` 唯一） | ✅ |
 | 对象写入（先对象后索引；7 个自描述元数据字段） | ✅ |
 | 对象存储：**本地目录** / **S3（COS / MinIO）** | ✅ |
@@ -75,14 +75,15 @@ POST /internal/flows
 - 限：单次 ≤ 4096 条 / body ≤ 4 MiB（超了就整批 400，**不截断**）；
 - 错误：字段不合法 / 客户未登记 / 批量超限 → 400 + `failures[]`；后端错 → 502（细节只进日志）。
 
-### 主机流记录：`GET /internal/flows`、`GET /internal/flows/peers`（读面）
+### 主机流记录：`GET /internal/flows`、`GET /internal/flows/peers`、`GET /internal/flows/aggregate`（读面）
 
 写在写端口，读在**读面**（两张监听不共用端口）。租户来自 `x-evidence-tenant`（BFF 算出来的，
 不接受浏览器传参），scope 要 `evidence:read` / `evidence:admin`（按类型细分的 scope 不够）。
 
 ```text
-GET /internal/flows?host_id=&since=&until=&peer=&direction=&protocol=&exclude=&bytes_gt=&plane=&limit=&cursor=
+GET /internal/flows?host_id=&since=&until=&peer=&direction=&protocol=&port=&peer_port=&exclude=&bytes_gt=&plane=&limit=&cursor=
 GET /internal/flows/peers?addr=&plane=&since=&until=&limit=
+GET /internal/flows/aggregate?host_id=&since=&until=&peer=&direction=&protocol=&port=&peer_port=&exclude=&plane=&min_bytes=&limit=&bucket_seconds=
 ```
 
 - 时间：`since` / `until` 是 RFC3339，半开区间 `[since, until)`；缺省最近 1 小时，最长 31 天（超了 400）；
@@ -93,9 +94,16 @@ GET /internal/flows/peers?addr=&plane=&since=&until=&limit=
   用于「不看某个对端」；`peers` 没有这个参数；
 - `bytes_gt` 是字节下限（非负整数）：只返回 `bytes` **严格大于**该值的行，
   用于滤掉小流量窗口；`peers` 同样没有这个参数；
+- `port` 是源或宿任一侧命中；`peer_port` 是**对端侧**（出站看 `dstport`、入站看 `srcport`），
+  与聚合边的分组口径一致；两者都是 `0..65535` 的十进制端口（前导零会规范成十进制）；
 - `plane`：`internet`（**默认**，只回公网面）/ `full`（网卡全流量面）/ `all`（两个面都回，仅列表接口）；
-  `peers` 只接受 `internet` / `full` —— 两个面在同一个对端上会有逐字相同的窗口，混在一起就是把同一批字节算两遍；
-- `peers`：对端是源（`srcaddr`）算入站、是宿（`dstaddr`）算出站，按主机汇总条数与字节。
+  `peers` 与 `aggregate` 只接受 `internet` / `full` —— 两个面在同一个对端上会有逐字相同的窗口，混在一起就是把同一批字节算两遍；
+- `peers`：对端是源（`srcaddr`）算入站、是宿（`dstaddr`）算出站，按主机汇总条数与字节；
+- `aggregate`：按 `(host_id, peer_addr, protocol, peer_port)` 聚合 `in`/`out` 字节、包、窗口数与
+  `first_seen` / `last_seen`，返回 Top-N 边 + 时间桶（`bucket_seconds` 60..86400，桶数上限 1000）+
+  覆盖标记（`truncated_windows` / `partial_windows`）；`min_bytes` 按边总字节隐藏低于阈值的边
+  （计入 `hidden_edges`，不丢数据）；`limit` 默认 200、最大 500；`in`/`out` 是相对被观测网卡的方向，
+  不是「谁发起」。
 
 设计见 `wist-design/doc/design/center/agent-flow-storage.md`。
 

@@ -16,7 +16,7 @@ use tower::ServiceExt;
 use wist_evidence::api::{self, ReadState};
 use wist_evidence::domain::Kind;
 use wist_evidence::domain::flow::{
-    FlowQuery, FlowRecordIn, RECORD_SCHEMA_NIC_V1, RECORD_SCHEMA_V1,
+    FlowAggregateQuery, FlowPlane, FlowQuery, FlowRecordIn, RECORD_SCHEMA_NIC_V1, RECORD_SCHEMA_V1,
 };
 use wist_evidence::infra::{
     Backend, Backends, FlowStore, MemoryFlowStore, MemoryIndex, MemoryObjectStore,
@@ -618,6 +618,8 @@ async fn memory_order_matches_the_documented_order() {
         until: chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until"),
         exclude: Vec::new(),
         bytes_gt: None,
+        port: None,
+        peer_port: None,
         plane: None,
     };
     let page = store.query(CUST, &filter, 10, None).await.expect("query");
@@ -644,6 +646,8 @@ async fn exclude_hides_rows_on_either_side() {
         until: chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until"),
         exclude: vec!["1.1.1.1".to_string()],
         bytes_gt: None,
+        port: None,
+        peer_port: None,
         plane: None,
     };
     let page = store.query(CUST, &excluded, 10, None).await.expect("query");
@@ -680,6 +684,8 @@ async fn bytes_gt_drops_small_windows() {
         until: chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until"),
         exclude: Vec::new(),
         bytes_gt: Some(256),
+        port: None,
+        peer_port: None,
         plane: None,
     };
     let page = store.query(CUST, &filter, 10, None).await.expect("query");
@@ -724,4 +730,604 @@ async fn flow_stats_reports_seeded_total_and_refuses_other_tenants() {
     // 调用方身份里没有的租户：404，不泄露存在性。
     let (status, _) = get(&app, "/internal/flows/stats?tenant=c-999", Some(CUST)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// ── 聚合视图（`/internal/flows/aggregate`） ──────────────────────────────────
+
+/// 聚合边 = 同一 `(host, peer, protocol, peer_port)` 的 in/out 分向累加；
+/// `hidden_edges` 只影响返回哪些边，不改变 `total_edges`，展开靠把阈值调回 0。
+#[tokio::test]
+async fn aggregate_merges_windows_and_splits_in_out() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    seed(&flows).await;
+    let app = read_router(flows);
+
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&bucket_seconds=300"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["plane"], "internet");
+    assert_eq!(body["total_edges"], 2, "{body}");
+    assert_eq!(body["hidden_edges"], 0, "{body}");
+    assert_eq!(body["truncated"], false, "{body}");
+
+    let edges = body["edges"].as_array().expect("edges");
+    assert_eq!(edges.len(), 2);
+    // 按总字节降序：host-1 两条出站共 200B 在前。
+    assert_eq!(edges[0]["host_id"], "host-1");
+    assert_eq!(edges[0]["peer_addr"], "1.1.1.1");
+    assert_eq!(edges[0]["protocol"], "6");
+    assert_eq!(edges[0]["peer_port"], "443");
+    assert_eq!(edges[0]["bytes_out"], 200);
+    assert_eq!(edges[0]["packets_out"], 2);
+    assert_eq!(edges[0]["windows_out"], 2);
+    assert_eq!(edges[0]["bytes_in"], 0);
+    assert_eq!(edges[0]["initiator"], "unknown");
+
+    assert_eq!(edges[1]["host_id"], "host-2");
+    assert_eq!(edges[1]["bytes_in"], 100);
+    assert_eq!(edges[1]["windows_in"], 1);
+    assert_eq!(edges[1]["bytes_out"], 0);
+
+    // 时间桶：两条窗口落在同一个 300s 桶（11:00:00Z 开始）。
+    let buckets = body["buckets"].as_array().expect("buckets");
+    assert_eq!(buckets.len(), 1, "{body}");
+    assert_eq!(buckets[0]["start"], "2026-09-15T11:00:00Z");
+    assert_eq!(buckets[0]["bytes_out"], 200);
+    assert_eq!(buckets[0]["bytes_in"], 100);
+    assert_eq!(buckets[0]["peers"], 1, "同一对端只算一次");
+
+    // 方向筛选：只有 host-2 的入站边。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&direction=in"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_edges"], 1, "{body}");
+    assert_eq!(body["edges"][0]["host_id"], "host-2");
+    assert_eq!(body["edges"][0]["bytes_in"], 100);
+
+    // 阈值：隐藏 100B 的 host-2 边，但总数仍报 2；阈值调到 0 立即恢复。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&min_bytes=150"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_edges"], 2);
+    assert_eq!(body["hidden_edges"], 1);
+    assert_eq!(body["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(body["edges"][0]["host_id"], "host-1");
+
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&min_bytes=0"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["hidden_edges"], 0);
+    assert_eq!(body["edges"].as_array().unwrap().len(), 2);
+
+    // Top-N：达到阈值的边超过 limit 时明确标记 truncated；limit=0 被夹到 1。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&limit=1"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(body["truncated"], true);
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&limit=0"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["edges"].as_array().unwrap().len(),
+        1,
+        "limit 夹到 1：{body}"
+    );
+}
+
+/// 聚合视图与列表同口径筛选：`port`（任一侧）/`peer_port`（对端侧）。
+#[tokio::test]
+async fn aggregate_filters_by_peer_and_peer_port() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    let app = read_router(flows.clone());
+    let mk = |start: i64, port: &str, bytes: u64| {
+        let mut row = record(start, "host-1", "out", "10.118.0.14", "1.1.1.1", "50000");
+        row.dstport = port.to_string();
+        row.bytes = bytes;
+        row
+    };
+    flows
+        .insert_batch(
+            CUST,
+            &[mk(1_789_470_120, "443", 100), mk(1_789_470_180, "80", 300)],
+        )
+        .await
+        .expect("seed");
+
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&peer_port=80"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let edges = body["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1, "{body}");
+    assert_eq!(edges[0]["peer_port"], "80");
+    assert_eq!(edges[0]["bytes_out"], 300);
+
+    // 任意一侧命中：本端端口 50000 两条都在。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&port=50000"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_edges"], 2, "{body}");
+
+    // 列表也支持同一组端口筛选（详情下钻用 `peer_port` 精确收口）。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows?{WINDOW}&peer_port=443"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["rows"][0]["dstport"], "443");
+
+    // 前导零规范成十进制，仍能命中库里存的 `"50000"`。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&port=050000"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_edges"], 2, "{body}");
+}
+
+/// 聚合必须单面：`plane=all` 会重复计字节，直接 400；桶宽与桶数也要校验。
+#[tokio::test]
+async fn aggregate_is_single_plane_and_validates_bucket_params() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    let app = read_router(flows.clone());
+    let internet = record(
+        1_789_470_120,
+        "host-1",
+        "out",
+        "10.118.0.14",
+        "1.1.1.1",
+        "50000",
+    );
+    let mut full = internet.clone();
+    full.record_schema = RECORD_SCHEMA_NIC_V1.to_string();
+    flows
+        .insert_batch(CUST, &[internet, full])
+        .await
+        .expect("seed");
+
+    for (query, expected_plane) in [
+        (format!("/internal/flows/aggregate?{WINDOW}"), "internet"),
+        (
+            format!("/internal/flows/aggregate?{WINDOW}&plane=full"),
+            "full",
+        ),
+    ] {
+        let (status, body) = get(&app, &query, Some(CUST)).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        assert_eq!(body["plane"], expected_plane);
+        let edges = body["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 1, "{query}: {body}");
+        assert_eq!(
+            edges[0]["bytes_out"], 100,
+            "两个面不得相加：{query}: {body}"
+        );
+    }
+
+    for query in [
+        format!("/internal/flows/aggregate?{WINDOW}&plane=all"),
+        format!("/internal/flows/aggregate?{WINDOW}&bucket_seconds=30"),
+        format!("/internal/flows/aggregate?{WINDOW}&bucket_seconds=abc"),
+        format!("/internal/flows/aggregate?{WINDOW}&min_bytes=-1"),
+        format!("/internal/flows/aggregate?{WINDOW}&port=notaport"),
+        format!("/internal/flows/aggregate?{WINDOW}&port=65536"),
+        format!("/internal/flows/aggregate?{WINDOW}&port=%2B80"),
+        format!("/internal/flows/aggregate?{WINDOW}&peer_port=65536"),
+        format!("/internal/flows/aggregate?{WINDOW}&bucket_seconds=86401"),
+        format!("/internal/flows/aggregate?{WINDOW}&protocol=47"),
+        // 24 小时 / 60 秒 = 1440 桶 > 1000 上限。
+        "/internal/flows/aggregate?since=2026-09-15T00:00:00Z&until=2026-09-16T00:00:00Z&bucket_seconds=60"
+            .to_string(),
+        // 1001 桶也超过上限。
+        "/internal/flows/aggregate?since=2026-09-15T00:00:00Z&until=2026-09-15T16:41:00Z&bucket_seconds=60"
+            .to_string(),
+    ] {
+        let (status, body) = get(&app, &query, Some(CUST)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert_eq!(
+            body["error"]["code"], "flow_query_invalid",
+            "{query}: {body}"
+        );
+    }
+
+    // 恰好 1000 桶允许（上限是「不超过」）。
+    let (status, body) = get(
+        &app,
+        "/internal/flows/aggregate?since=2026-09-15T00:00:00Z&until=2026-09-15T16:40:00Z&bucket_seconds=60",
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// 聚合的同口径筛选组合、阈值边界（等于阈值可见）与时间桶对齐。
+#[tokio::test]
+async fn aggregate_filters_compose_and_threshold_boundaries() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    let app = read_router(flows.clone());
+    let mut a = record(
+        1_789_470_120,
+        "host-1",
+        "out",
+        "10.0.0.1",
+        "1.1.1.1",
+        "50000",
+    );
+    a.bytes = 100;
+    let mut b = record(
+        1_789_470_180,
+        "host-1",
+        "out",
+        "10.0.0.1",
+        "1.1.1.1",
+        "50001",
+    );
+    b.bytes = 60;
+    b.protocol = "17".to_string();
+    b.dstport = "53".to_string();
+    let mut c = record(
+        1_789_470_240,
+        "host-2",
+        "out",
+        "10.0.0.2",
+        "1.1.1.1",
+        "50002",
+    );
+    c.bytes = 80;
+    c.dstport = "80".to_string();
+    let mut d = record(
+        1_789_470_300,
+        "host-1",
+        "out",
+        "10.0.0.1",
+        "2.2.2.2",
+        "50003",
+    );
+    d.bytes = 40;
+    flows.insert_batch(CUST, &[a, b, c, d]).await.expect("seed");
+
+    // host_id + direction + protocol 组合。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&host_id=host-1&direction=out&protocol=6"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_edges"], 2, "仅 host-1 的 TCP 出站边：{body}");
+    let edges = body["edges"].as_array().unwrap();
+    assert_eq!(edges[0]["peer_addr"], "1.1.1.1");
+    assert_eq!(edges[0]["bytes_out"], 100);
+    assert_eq!(edges[1]["peer_addr"], "2.2.2.2");
+    assert_eq!(edges[1]["bytes_out"], 40);
+
+    // peer 与 exclude 同口径：peer 命中保留，exclude 命中丢掉。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&peer=1.1.1.1"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_edges"], 3, "三条对端是 1.1.1.1：{body}");
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&exclude=1.1.1.1"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_edges"], 1, "只剩 2.2.2.2：{body}");
+    assert_eq!(body["edges"][0]["peer_addr"], "2.2.2.2");
+
+    // 阈值边界：total == min_bytes 可见，小于才隐藏。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&min_bytes=40"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["hidden_edges"], 0, "40 字节边等于阈值应可见：{body}");
+    assert_eq!(body["edges"].as_array().unwrap().len(), 4);
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&min_bytes=41"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_edges"], 4);
+    assert_eq!(body["hidden_edges"], 1, "40 字节边低于 41 被隐藏：{body}");
+    assert_eq!(body["edges"].as_array().unwrap().len(), 3);
+
+    // 时间桶：300s 桶把 11:02/03/04 合在一起，11:05 单独一桶；60s 则每行一桶。
+    // 用 15 分钟小窗口，避免 24h / 60s 超出 1000 桶上限。
+    const SHORT_WINDOW: &str = "since=2026-09-15T11:00:00Z&until=2026-09-15T11:15:00Z";
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{SHORT_WINDOW}&bucket_seconds=300"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let buckets = body["buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), 2, "{body}");
+    assert_eq!(buckets[0]["start"], "2026-09-15T11:00:00Z");
+    assert_eq!(buckets[1]["start"], "2026-09-15T11:05:00Z");
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{SHORT_WINDOW}&bucket_seconds=60"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["buckets"].as_array().unwrap().len(), 4, "{body}");
+    let buckets = body["buckets"].as_array().unwrap();
+    assert_eq!(buckets[0]["start"], "2026-09-15T11:02:00Z");
+    assert_eq!(buckets[3]["start"], "2026-09-15T11:05:00Z");
+}
+
+/// 内存存储的聚合也按租户隔离。
+#[tokio::test]
+async fn aggregate_is_scoped_to_the_calling_tenant() {
+    let store = MemoryFlowStore::new();
+    let row = record(
+        1_789_470_120,
+        "host-1",
+        "out",
+        "10.0.0.1",
+        "1.1.1.1",
+        "50000",
+    );
+    store.insert_batch("c-001", &[row]).await.expect("seed");
+    let query = FlowAggregateQuery {
+        host_id: None,
+        peer: None,
+        direction: None,
+        protocol: None,
+        port: None,
+        peer_port: None,
+        since: chrono::DateTime::from_timestamp(1_789_470_000, 0).expect("since"),
+        until: chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until"),
+        exclude: Vec::new(),
+        plane: FlowPlane::Internet,
+        min_bytes: 0,
+        limit: 10,
+        bucket_seconds: 300,
+    };
+    let mine = store.aggregate("c-001", &query).await.expect("mine");
+    assert_eq!(mine.total_edges, 1);
+    let other = store.aggregate("c-002", &query).await.expect("other");
+    assert_eq!(other.total_edges, 0);
+    assert!(other.edges.is_empty());
+}
+
+/// 聚合视图的租户闸、scope 闸、覆盖标记与空租户行为与 `/internal/flows` 一致。
+#[tokio::test]
+async fn aggregate_respects_tenant_gates_and_reports_coverage() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    let mut partial = record(
+        1_789_470_120,
+        "host-1",
+        "out",
+        "10.118.0.14",
+        "1.1.1.1",
+        "50000",
+    );
+    partial.partial = Some(true);
+    partial.partial_reason = Some("started_mid_window".to_string());
+    partial.truncated = true;
+    flows.insert_batch(CUST, &[partial]).await.expect("seed");
+    let app = read_router(flows);
+
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["coverage"]["truncated_windows"], 1, "{body}");
+    assert_eq!(body["coverage"]["partial_windows"], 1, "{body}");
+
+    // 越界租户 → 404；未登记租户 → 空聚合（不是错误）。
+    let (status, _) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&tenant={CUST}"),
+        Some("c-002"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}"),
+        Some("c-003"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_edges"], 0);
+    assert!(body["edges"].as_array().unwrap().is_empty());
+    assert!(body["buckets"].as_array().unwrap().is_empty());
+
+    // 只有细分 scope：流量不在范围内 → 404。
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("/internal/flows/aggregate?{WINDOW}"))
+        .header("x-evidence-tenant", CUST)
+        .header("x-evidence-scopes", "evidence:read:investigation_report")
+        .header("x-evidence-max-sensitivity", "paths")
+        .body(Body::empty())
+        .expect("request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+/// 入站按 `srcport` 归入对端端口；时间窗是 `[since, until)` 半开区间；
+/// `first_seen` / `last_seen` 反映该边实际命中的窗口。
+#[tokio::test]
+async fn aggregate_groups_inbound_by_src_port_and_uses_half_open_bounds() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    let app = read_router(flows.clone());
+    // 11:00:00 恰好是 since（计入）；11:10:00 恰好是 until（不计入）。
+    let at_since = record(
+        1_789_470_000,
+        "host-1",
+        "out",
+        "10.0.0.1",
+        "1.1.1.1",
+        "50000",
+    );
+    let at_until = record(
+        1_789_470_600,
+        "host-1",
+        "out",
+        "10.0.0.1",
+        "2.2.2.2",
+        "50000",
+    );
+    let mut inbound = record(1_789_470_300, "host-1", "in", "3.3.3.3", "10.0.0.1", "8443");
+    inbound.dstport = "50000".to_string();
+    inbound.bytes = 250;
+    flows
+        .insert_batch(CUST, &[at_since, at_until, inbound])
+        .await
+        .expect("seed");
+
+    let window = "since=2026-09-15T11:00:00Z&until=2026-09-15T11:10:00Z";
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{window}&bucket_seconds=300"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_edges"], 2, "until 边界上的边不计入：{body}");
+    let edges = body["edges"].as_array().unwrap();
+    assert_eq!(edges[0]["peer_addr"], "3.3.3.3");
+    assert_eq!(edges[0]["peer_port"], "8443", "入站的对端端口是 srcport");
+    assert_eq!(edges[0]["bytes_in"], 250);
+    assert_eq!(edges[0]["windows_in"], 1);
+    assert_eq!(edges[0]["bytes_out"], 0);
+    assert_eq!(edges[0]["first_seen"], "2026-09-15T11:05:00Z");
+    assert_eq!(edges[0]["last_seen"], "2026-09-15T11:05:00Z");
+    assert_eq!(edges[1]["peer_addr"], "1.1.1.1");
+    assert_eq!(edges[1]["first_seen"], "2026-09-15T11:00:00Z");
+    assert!(edges.iter().all(|edge| edge["peer_addr"] != "2.2.2.2"));
+
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{window}&peer_port=8443"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_edges"], 1, "{body}");
+    assert_eq!(body["edges"][0]["peer_addr"], "3.3.3.3");
+}
+
+/// 极端 `u64` 字节 / 包数不能回绕成负数，也不能被阈值误隐藏。
+#[tokio::test]
+async fn aggregate_saturates_extreme_byte_counts() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    let app = read_router(flows.clone());
+    let mut huge = record(
+        1_789_470_120,
+        "host-1",
+        "out",
+        "10.0.0.1",
+        "1.1.1.1",
+        "50000",
+    );
+    huge.bytes = u64::MAX;
+    huge.packets = u64::MAX;
+    flows.insert_batch(CUST, &[huge]).await.expect("seed");
+
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&min_bytes=1024"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["hidden_edges"], 0,
+        "饱和后仍是极大值，不应被隐藏：{body}"
+    );
+    let edge = &body["edges"][0];
+    assert_eq!(edge["bytes_out"], i64::MAX);
+    assert_eq!(edge["packets_out"], i64::MAX);
+}
+
+/// 聚合 Top-N 的 `limit` 被夹到 `MAX_AGGREGATE_LIMIT`（500），并如实报 `truncated`。
+#[tokio::test]
+async fn aggregate_top_n_is_capped_at_the_max_limit() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    let app = read_router(flows.clone());
+    let rows: Vec<FlowRecordIn> = (0..501)
+        .map(|index| {
+            let mut row = record(
+                1_789_470_120,
+                "host-1",
+                "out",
+                "10.0.0.1",
+                &format!("1.1.{}.{}", index / 254 + 1, index % 254 + 1),
+                "50000",
+            );
+            row.bytes = 10_000 - index as u64;
+            row
+        })
+        .collect();
+    flows.insert_batch(CUST, &rows).await.expect("seed");
+
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&limit=100000"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_edges"], 501);
+    assert_eq!(
+        body["edges"].as_array().unwrap().len(),
+        500,
+        "limit 被夹到 500：{body}"
+    );
+    assert_eq!(body["truncated"], true);
 }

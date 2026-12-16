@@ -17,7 +17,7 @@
 #![cfg(feature = "pg")]
 
 use wist_evidence::domain::{
-    FlowPlane, FlowQuery, FlowRecordIn, RECORD_SCHEMA_NIC_V1, RECORD_SCHEMA_V1,
+    FlowAggregateQuery, FlowPlane, FlowQuery, FlowRecordIn, RECORD_SCHEMA_NIC_V1, RECORD_SCHEMA_V1,
 };
 use wist_evidence::infra::{FlowStore, PgFlowStore};
 
@@ -206,6 +206,8 @@ async fn the_two_planes_coexist_on_the_same_window() {
         until,
         exclude: Vec::new(),
         bytes_gt: None,
+        port: None,
+        peer_port: None,
         plane,
     };
 
@@ -277,6 +279,8 @@ async fn queries_and_peer_rollups_work_across_partitions() {
         until,
         exclude: Vec::new(),
         bytes_gt: None,
+        port: None,
+        peer_port: None,
         plane: None,
     };
     let rows = store.query(TENANT, &all, 10, None).await.expect("query");
@@ -358,4 +362,138 @@ async fn queries_and_peer_rollups_work_across_partitions() {
     assert_eq!(hosts[1].host_id, "host-b");
     assert_eq!(hosts[1].flows_in, 1);
     assert_eq!(hosts[1].flows_out, 0);
+}
+
+/// 聚合查询的真机契约：`filter (where …)`、时间桶取整、`count(distinct …)` 与覆盖计数。
+#[tokio::test]
+#[ignore = "需要真 PG：设置 EVIDENCE_TEST_PG_URL"]
+async fn aggregate_edges_and_buckets_work_across_partitions() {
+    let Some(url) = database_url() else {
+        eprintln!("skip: EVIDENCE_TEST_PG_URL not set");
+        return;
+    };
+
+    let index = wist_evidence::infra::PgIndex::connect(&url)
+        .await
+        .expect("connect");
+    index.migrate().await.expect("migrate");
+    let store = PgFlowStore::from_pool(index.pool().clone());
+
+    const TENANT: &str = "c-agg";
+    let mut early = record(1_789_470_120, "443");
+    early.bytes = 100;
+    let mut late = record(1_789_470_180, "443");
+    late.bytes = 200;
+    let mut inbound = record(1_789_470_240, "8443");
+    inbound.host_id = "host-2".to_string();
+    inbound.host_name = Some("vm-db-01".to_string());
+    inbound.direction = "in".to_string();
+    inbound.srcaddr = "1.1.1.1".to_string();
+    inbound.srcport = "443".to_string();
+    inbound.dstaddr = "10.118.0.25".to_string();
+    inbound.dstport = "8443".to_string();
+    inbound.bytes = 150;
+    inbound.truncated = true;
+    inbound.partial = Some(true);
+    inbound.partial_reason = Some("started_mid_window".to_string());
+    let mut small = record(1_789_470_300, "80");
+    small.bytes = 10;
+    store
+        .insert_batch(TENANT, &[early, late, inbound, small])
+        .await
+        .expect("seed");
+
+    let since = chrono::DateTime::from_timestamp(1_789_470_000, 0).expect("since");
+    let until = chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until");
+    let query = FlowAggregateQuery {
+        host_id: None,
+        peer: None,
+        direction: None,
+        protocol: None,
+        port: None,
+        peer_port: None,
+        since,
+        until,
+        exclude: Vec::new(),
+        plane: FlowPlane::Internet,
+        min_bytes: 100,
+        limit: 10,
+        bucket_seconds: 300,
+    };
+    let page = store.aggregate(TENANT, &query).await.expect("aggregate");
+    assert_eq!(page.plane, "internet");
+    assert_eq!(page.total_edges, 3, "443 / 80 / 入站三条分组");
+    assert_eq!(page.hidden_edges, 1, "80 端口只有 10 字节，被阈值隐藏");
+    assert!(!page.truncated);
+    assert_eq!(page.edges.len(), 2);
+    assert_eq!(page.edges[0].host_id, "host-1");
+    assert_eq!(page.edges[0].peer_addr, "1.1.1.1");
+    assert_eq!(page.edges[0].protocol, "6");
+    assert_eq!(page.edges[0].peer_port, "443");
+    assert_eq!(page.edges[0].bytes_out, 300);
+    assert_eq!(page.edges[0].bytes_in, 0);
+    assert_eq!(page.edges[0].windows_out, 2);
+    assert_eq!(page.edges[0].initiator, "unknown");
+    assert_eq!(page.edges[1].host_id, "host-2");
+    assert_eq!(page.edges[1].peer_port, "443", "入站的对端端口是 srcport");
+    assert_eq!(page.edges[1].bytes_in, 150);
+    assert_eq!(page.edges[1].windows_in, 1);
+
+    assert_eq!(
+        page.buckets.len(),
+        2,
+        "前三条在 11:00 桶，小流量那条在 11:05 桶"
+    );
+    assert_eq!(page.buckets[0].start.timestamp(), 1_789_470_000);
+    assert_eq!(page.buckets[0].bytes_out, 300);
+    assert_eq!(page.buckets[0].bytes_in, 150);
+    assert_eq!(page.buckets[0].windows, 3);
+    assert_eq!(page.buckets[0].peers, 1, "同一对端只算一次");
+    assert_eq!(page.buckets[1].start.timestamp(), 1_789_470_300);
+    assert_eq!(page.buckets[1].bytes_out, 10);
+    assert_eq!(page.buckets[1].windows, 1);
+
+    assert_eq!(page.coverage.truncated_windows, 1);
+    assert_eq!(page.coverage.partial_windows, 1);
+
+    // 端口筛选与 Top-N 截断：同一套参数在 PG 语句里也要生效。
+    let by_port = FlowAggregateQuery {
+        port: Some("8443".to_string()),
+        ..query.clone()
+    };
+    let page = store.aggregate(TENANT, &by_port).await.expect("by port");
+    assert_eq!(page.total_edges, 1, "只有入站的 8443 端口命中");
+    assert_eq!(page.edges.len(), 1);
+    assert_eq!(page.edges[0].host_id, "host-2");
+
+    let by_peer_port = FlowAggregateQuery {
+        peer_port: Some("443".to_string()),
+        ..query.clone()
+    };
+    let page = store
+        .aggregate(TENANT, &by_peer_port)
+        .await
+        .expect("by peer port");
+    assert_eq!(page.total_edges, 2, "出站 dstport=443 与入站 srcport=443");
+
+    let limited = FlowAggregateQuery {
+        limit: 1,
+        ..query.clone()
+    };
+    let page = store.aggregate(TENANT, &limited).await.expect("limited");
+    assert_eq!(page.edges.len(), 1);
+    assert!(page.truncated, "达到阈值的边多于 limit");
+
+    // 同一批数据在另一个面上没有记录：单面隔离。
+    let full = FlowAggregateQuery {
+        plane: FlowPlane::Full,
+        ..query
+    };
+    let page = store
+        .aggregate(TENANT, &full)
+        .await
+        .expect("aggregate full");
+    assert_eq!(page.total_edges, 0);
+    assert!(page.edges.is_empty());
+    assert!(page.buckets.is_empty());
 }

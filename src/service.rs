@@ -15,7 +15,10 @@ use serde::Serialize;
 
 use crate::domain::Artifact;
 use crate::domain::artifact::{Durability, new_artifact_id, object_key};
-use crate::domain::flow::{FlowPage, FlowPeerRow, FlowPlane, FlowQuery};
+use crate::domain::flow::{
+    FlowAggregatePage, FlowAggregateQuery, FlowCoverage, FlowPage, FlowPeerRow, FlowPlane,
+    FlowQuery, MAX_AGGREGATE_LIMIT,
+};
 use crate::domain::kind::{Kind, RetentionClass, Sensitivity, Verdict};
 use crate::infra::{Backends, FlowStoreStats, IndexError, ListFilter, ObjectMeta, StoreError};
 
@@ -668,6 +671,47 @@ impl EvidenceService {
                 query.until,
                 query.limit.clamp(1, MAX_LIST_LIMIT),
             )
+            .await
+            .map_err(|err| ReadError::Backend(err.to_string()))
+    }
+
+    /// 流量拓扑的聚合查询（`GET /internal/flows/aggregate`）。
+    ///
+    /// 租户闸与 `/internal/flows` 完全一致；必须指定单个平面（不做跨面合并）。
+    pub async fn flow_aggregate(
+        &self,
+        principal: &ReadPrincipal,
+        tenant_id: &str,
+        query: &FlowAggregateQuery,
+    ) -> Result<FlowAggregatePage, ReadError> {
+        if !principal.can_read_flows() {
+            return Err(ReadError::NotFound);
+        }
+        if !principal
+            .tenant_ids
+            .iter()
+            .any(|tenant| tenant == tenant_id)
+        {
+            return Err(ReadError::NotFound);
+        }
+        let mut query = query.clone();
+        query.limit = query.limit.clamp(1, MAX_AGGREGATE_LIMIT);
+        let Some(store) = self.backends.flows_for(tenant_id) else {
+            return Ok(FlowAggregatePage {
+                plane: query.plane.as_str().to_string(),
+                total_edges: 0,
+                hidden_edges: 0,
+                truncated: false,
+                edges: Vec::new(),
+                buckets: Vec::new(),
+                coverage: FlowCoverage {
+                    truncated_windows: 0,
+                    partial_windows: 0,
+                },
+            });
+        };
+        store
+            .aggregate(tenant_id, &query)
             .await
             .map_err(|err| ReadError::Backend(err.to_string()))
     }
