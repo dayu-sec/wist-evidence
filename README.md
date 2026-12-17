@@ -44,12 +44,29 @@
 流记录**不走** `/internal/evidence`：那条路径是「一产物一对象」，
 而流是每主机每 60s 每五元组一条（百万级/天）。两者落在**同一个客户库**，但表不同。
 
-两种记录版本，**字段集相同、口径不同**：
+两种记录版本、两个观测面（v1 / v2 双读；v2 只新增连接来源字段，其余字段与口径不变）：
 
 | `record_schema` | 观测面 | 口径 |
 |---|---|---|
 | `wist.host_flow/v1` | `internet` | 只留「一端是公网」 |
 | `wist.nic_flow/v1` | `full` | 不做地址过滤（东西向也算） |
+| `wist.host_flow/v2` | `internet` | 同 v1 + 连接来源字段 |
+| `wist.nic_flow/v2` | `full` | 同 v1（全流量）+ 连接来源字段 |
+| `wist.internal_flow/v1` | 独立会话表 | 内网关注规则命中的**会话级**记录（非 60s 窗口） |
+
+v2 的来源字段：`traffic_role`（`endpoint` / `forwarded` / `unknown`）、`instigated_by`
+（`local` / `remote` / `unknown`，仅 `endpoint` 可为 `local` / `remote`）、
+`initiated_direction`（`in` / `out` / `unknown`）恒出现，`tcp_flags`（`syn` / `syn+ack`）可选。
+**v1 历史行没有来源字段，读侧一律按 `unknown` 返回**（不折叠到任何一侧）。
+
+升级顺序：**先部署带迁移 `0007` 的证据服务，再把 agentd 的
+`[telemetry.flows] record_version` 切到 `v2`**（旧证据服务收到 v2 记录会按
+`unsupported_record_schema` 整批拒收）；v1 与 v2 可同时写入，v1 历史行继续可查。
+
+`wist.internal_flow/v1`（issue #68）走独立表 `internal_flow_session`（迁移 `0008`），
+会话级字段包括 `first_seen` / `last_seen` / `packets` / `bytes`、规则 `rule_id` 与
+`traffic_role` / `instigated_by` / `initiated_direction` / `tcp_flags`；与 `flow_window`
+的窗口平面**不得相加**。可与会话记录同批提供（按 schema 分流到各自的表）。
 
 ```text
 POST /internal/flows
@@ -71,20 +88,27 @@ POST /internal/flows
 `body` 是契约对象的 **JSON 文本**（数据面不拆字段），直接给对象也接受。
 
 - 表：`flow_window`，按 `window_start` **天分区**，分区由写入端按需创建（`flow_window_pYYYYMMDD`）；
+  `wist.internal_flow/v1` 落 `internal_flow_session`，按 `first_seen` 天分区
+  （`internal_flow_session_pYYYYMMDD`）；
 - 幂等：唯一键 = 11 段业务键 + `plane` + `tenant_id`，`on conflict do update`（**覆盖**，不累加）；
 - 限：单次 ≤ 4096 条 / body ≤ 4 MiB（超了就整批 400，**不截断**）；
 - 错误：字段不合法 / 客户未登记 / 批量超限 → 400 + `failures[]`；后端错 → 502（细节只进日志）。
 
-### 主机流记录：`GET /internal/flows`、`GET /internal/flows/peers`、`GET /internal/flows/aggregate`（读面）
+### 主机流记录：`GET /internal/flows`、`GET /internal/flows/peers`、`GET /internal/flows/aggregate`、`GET /internal/flows/internal`（读面）
 
 写在写端口，读在**读面**（两张监听不共用端口）。租户来自 `x-evidence-tenant`（BFF 算出来的，
 不接受浏览器传参），scope 要 `evidence:read` / `evidence:admin`（按类型细分的 scope 不够）。
 
 ```text
-GET /internal/flows?host_id=&since=&until=&peer=&direction=&protocol=&port=&peer_port=&exclude=&bytes_gt=&plane=&limit=&cursor=
+GET /internal/flows?host_id=&since=&until=&peer=&direction=&protocol=&port=&peer_port=&exclude=&bytes_gt=&plane=&traffic_role=&instigated_by=&initiated_direction=&limit=&cursor=
 GET /internal/flows/peers?addr=&plane=&since=&until=&limit=
-GET /internal/flows/aggregate?host_id=&since=&until=&peer=&direction=&protocol=&port=&peer_port=&exclude=&plane=&min_bytes=&limit=&bucket_seconds=
+GET /internal/flows/aggregate?host_id=&since=&until=&peer=&direction=&protocol=&port=&peer_port=&exclude=&plane=&traffic_role=&instigated_by=&initiated_direction=&min_bytes=&limit=&bucket_seconds=
+GET /internal/flows/internal?host_id=&rule_id=&since=&until=&peer=&direction=&protocol=&port=&peer_port=&exclude=&traffic_role=&instigated_by=&initiated_direction=&limit=&cursor=
 ```
+
+`GET /internal/flows/internal` 返回内网关注会话（`wist.internal_flow/v1`，独立表）：
+时间窗按**会话重叠**判定（`last_seen >= since && first_seen < until`），排序按 `first_seen` 倒序；
+返回行字段与窗口行不同（含 `rule_id` / `first_seen` / `last_seen`，没有 `window_start` / `window_seconds`）。
 
 - 时间：`since` / `until` 是 RFC3339，半开区间 `[since, until)`；缺省最近 1 小时，最长 31 天（超了 400）；
 - 分页：默认 `limit=500`、最大 5000，`cursor` 是上一页的 `next_cursor`（P0 = 十进制 offset）；
@@ -98,6 +122,10 @@ GET /internal/flows/aggregate?host_id=&since=&until=&peer=&direction=&protocol=&
   与聚合边的分组口径一致；两者都是 `0..65535` 的十进制端口（前导零会规范成十进制）；
 - `plane`：`internet`（**默认**，只回公网面）/ `full`（网卡全流量面）/ `all`（两个面都回，仅列表接口）；
   `peers` 与 `aggregate` 只接受 `internet` / `full` —— 两个面在同一个对端上会有逐字相同的窗口，混在一起就是把同一批字节算两遍；
+- `traffic_role` / `instigated_by` / `initiated_direction` 是来源筛选（闭集，越界 400）：
+  列表与聚合都支持，可叠加其他筛选；v1 历史行在三个维度上都算 `unknown`；
+- 返回行新增 `traffic_role` / `instigated_by` / `initiated_direction` / `tcp_flags`；
+  聚合边的 `initiator` 取记录 `instigated_by`：只出现同一侧才给出该侧，冲突或全是 `unknown` 时为 `unknown`；
 - `peers`：对端是源（`srcaddr`）算入站、是宿（`dstaddr`）算出站，按主机汇总条数与字节；
 - `aggregate`：按 `(host_id, peer_addr, protocol, peer_port)` 聚合 `in`/`out` 字节、包、窗口数与
   `first_seen` / `last_seen`，返回 Top-N 边 + 时间桶（`bucket_seconds` 60..86400，桶数上限 1000）+

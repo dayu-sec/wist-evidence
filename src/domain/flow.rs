@@ -1,6 +1,6 @@
-//! 主机流记录的窗口行（`wist.host_flow/v1`）。
+//! 主机流记录的窗口行（`wist.host_flow/v1` 与 `wist.host_flow/v2`）。
 //!
-//! 形状的唯一权威在 `wist_contracts::host_flow::HostFlowRecord`（agentd 产出）。
+//! 形状的唯一权威在 `wist_contracts::host_flow::HostFlowRecord` / `HostFlowV2Record`（agentd 产出）。
 //! 证据服务不依赖那个 crate，也不重建模型：网关已经按契约严格解析并校验过一遍，
 //! 到这里只做**落库需要的那部分**——所以这里的结构体：
 //!
@@ -9,6 +9,10 @@
 //!   版本闸门在 `validate` 里）；
 //! - **重新做不变量检查**：不信任"上游已经查过"，因为这条链路有两个调用方
 //!   （网关转发、现场 curl 补投），校验只有一份才算稳。
+//!
+//! v1 / v2 双读：v2 只新增连接来源字段（`traffic_role` / `instigated_by` /
+//! `initiated_direction` 恒出现，`tcp_flags` 可选），其余字段与口径不变。
+//! v1 历史记录没有来源字段，读侧一律按 `unknown` 处理（不折叠到任何一侧）。
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -16,12 +20,27 @@ use serde::{Deserialize, Serialize};
 /// v1 记录版本。改字段语义要升它（与契约 crate 同值）。
 pub const RECORD_SCHEMA_V1: &str = "wist.host_flow/v1";
 
+/// v2 记录版本：v1 字段 + 连接来源（`traffic_role` / `instigated_by` /
+/// `initiated_direction` / 可选 `tcp_flags`）。
+pub const RECORD_SCHEMA_V2: &str = "wist.host_flow/v2";
+
 /// 网卡全流量记录版本（`wist.nic_flow/v1`）。
 ///
 /// 与 [`RECORD_SCHEMA_V1`] 是**两个闸门**，但字段集完全相同 —— 契约侧
 /// （`wist_contracts::nic_flow`）就是同一个结构体的别名，差别只有口径：
 /// 公网面只留「一端是公网」，全流量面不做地址过滤。
 pub const RECORD_SCHEMA_NIC_V1: &str = "wist.nic_flow/v1";
+
+/// 网卡全流量记录的 v2 版本（与 [`RECORD_SCHEMA_V2`] 同一套来源字段）。
+pub const RECORD_SCHEMA_NIC_V2: &str = "wist.nic_flow/v2";
+
+/// 来源字段闭集与 `wist_contracts::flow_origin` 同值（证据服务不依赖那个 crate）。
+pub const TRAFFIC_ROLES: [&str; 3] = ["endpoint", "forwarded", "unknown"];
+pub const INSTIGATED_BYS: [&str; 3] = ["local", "remote", "unknown"];
+pub const INITIATED_DIRECTIONS: [&str; 3] = ["in", "out", "unknown"];
+pub const TCP_FLAGS_EVIDENCE: [&str; 2] = ["syn", "syn+ack"];
+/// 来源字段缺失（v1 历史数据 / 未证实）时的读侧归一值。
+pub const ORIGIN_UNKNOWN: &str = "unknown";
 
 /// 一条记录属于哪个观测面。**由 `record_schema` 决定**，不看 `ifname`：
 /// 同一张网卡可能同时被两个面观测（平台显式指定 + `HostFlow:auto` 选中同一张卡），
@@ -45,13 +64,13 @@ impl FlowPlane {
     }
 
     /// 由记录版本得平面；未知版本返回 `None`（就是 [`FlowRecordIn::validate`] 的那道闸门）。
+    ///
+    /// v1 / v2 都认：版本只决定字段集，不改变平面口径。
     pub fn from_schema(schema: &str) -> Option<Self> {
-        if schema == RECORD_SCHEMA_V1 {
-            Some(Self::Internet)
-        } else if schema == RECORD_SCHEMA_NIC_V1 {
-            Some(Self::Full)
-        } else {
-            None
+        match schema {
+            RECORD_SCHEMA_V1 | RECORD_SCHEMA_V2 => Some(Self::Internet),
+            RECORD_SCHEMA_NIC_V1 | RECORD_SCHEMA_NIC_V2 => Some(Self::Full),
+            _ => None,
         }
     }
 
@@ -146,6 +165,16 @@ pub struct FlowRecordIn {
     pub partial: Option<bool>,
     #[serde(default)]
     pub partial_reason: Option<String>,
+    // ── v2 连接来源字段（v2 恒出现；v1 缺失，读侧按 `unknown`）──
+    #[serde(default)]
+    pub traffic_role: Option<String>,
+    #[serde(default)]
+    pub instigated_by: Option<String>,
+    #[serde(default)]
+    pub initiated_direction: Option<String>,
+    /// 握手证据包的规范标志串（`syn` / `syn+ack`）；无证据或非 TCP 不出现。
+    #[serde(default)]
+    pub tcp_flags: Option<String>,
 }
 
 impl FlowRecordIn {
@@ -155,6 +184,16 @@ impl FlowRecordIn {
         // 两个面各一个闸门：**取值**决定平面，字段集不变。
         if self.plane().is_none() {
             return Err("unsupported_record_schema");
+        }
+        // 版本闸门：来源字段只属于 v2；v1 带来源字段说明上游改了字段集却没升版本。
+        let v2 = self.is_v2_schema();
+        if !v2
+            && (self.traffic_role.is_some()
+                || self.instigated_by.is_some()
+                || self.initiated_direction.is_some()
+                || self.tcp_flags.is_some())
+        {
+            return Err("origin_fields_require_v2");
         }
         if self.direction != "in" && self.direction != "out" {
             return Err("invalid_direction");
@@ -177,7 +216,55 @@ impl FlowRecordIn {
         {
             return Err("missing_identity");
         }
+        if v2 {
+            // 与 `HostFlowV2Record::validate` 同口径：三字段恒出现、闭集、
+            // 非 endpoint 不得声称 `local`/`remote`。
+            let (Some(role), Some(instigated), Some(initiated)) = (
+                self.traffic_role.as_deref(),
+                self.instigated_by.as_deref(),
+                self.initiated_direction.as_deref(),
+            ) else {
+                return Err("missing_origin_fields");
+            };
+            if !TRAFFIC_ROLES.contains(&role) {
+                return Err("invalid_traffic_role");
+            }
+            if !INSTIGATED_BYS.contains(&instigated) {
+                return Err("invalid_instigated_by");
+            }
+            if !INITIATED_DIRECTIONS.contains(&initiated) {
+                return Err("invalid_initiated_direction");
+            }
+            if role != "endpoint" && instigated != ORIGIN_UNKNOWN {
+                return Err("instigated_by_requires_endpoint_role");
+            }
+            if let Some(flags) = self.tcp_flags.as_deref()
+                && !TCP_FLAGS_EVIDENCE.contains(&flags)
+            {
+                return Err("invalid_tcp_flags");
+            }
+        }
         Ok(())
+    }
+
+    /// 是否是 v2 记录版本（`wist.host_flow/v2` 或 `wist.nic_flow/v2`）。
+    pub fn is_v2_schema(&self) -> bool {
+        matches!(
+            self.record_schema.as_str(),
+            RECORD_SCHEMA_V2 | RECORD_SCHEMA_NIC_V2
+        )
+    }
+
+    /// 归一后的来源字段（缺失 = `unknown`）+ 证据串，供行转换与落库共用。
+    pub(crate) fn origin_values(&self) -> (&str, &str, &str, Option<&str>) {
+        (
+            self.traffic_role.as_deref().unwrap_or(ORIGIN_UNKNOWN),
+            self.instigated_by.as_deref().unwrap_or(ORIGIN_UNKNOWN),
+            self.initiated_direction
+                .as_deref()
+                .unwrap_or(ORIGIN_UNKNOWN),
+            self.tcp_flags.as_deref(),
+        )
     }
 
     /// 幂等键在日志/诊断里的可读形式（**不是**入库用的键，入库走唯一约束）。
@@ -201,6 +288,7 @@ impl FlowRecordIn {
 
     /// 读侧的一行（形状与写侧一致，只是不带 `end` 之类的派生字段）。
     pub(crate) fn to_row(&self) -> FlowRow {
+        let (traffic_role, instigated_by, initiated_direction, tcp_flags) = self.origin_values();
         FlowRow {
             plane: self
                 .plane()
@@ -227,6 +315,10 @@ impl FlowRecordIn {
             truncated: self.truncated,
             partial: self.partial.unwrap_or(false),
             partial_reason: self.partial_reason.clone(),
+            traffic_role: traffic_role.to_string(),
+            instigated_by: instigated_by.to_string(),
+            initiated_direction: initiated_direction.to_string(),
+            tcp_flags: tcp_flags.map(str::to_string),
         }
     }
 }
@@ -253,6 +345,12 @@ pub struct FlowQuery {
     /// 只看某个观测面。`None` = 不过滤（两个平面都返回）——
     /// 接口层的默认值是 `internet`（保持历史口径），显式 `plane=all` 才会拿到 `None`。
     pub plane: Option<FlowPlane>,
+    /// 连接来源筛选（v2）：`endpoint` / `forwarded` / `unknown`；v1 历史行归 `unknown`。
+    pub traffic_role: Option<String>,
+    /// 发起方筛选（v2）：`local` / `remote` / `unknown`；v1 历史行归 `unknown`。
+    pub instigated_by: Option<String>,
+    /// 发起握手包方向筛选（v2）：`in` / `out` / `unknown`；v1 历史行归 `unknown`。
+    pub initiated_direction: Option<String>,
 }
 
 /// 查询返回的一行窗口记录。
@@ -284,6 +382,14 @@ pub struct FlowRow {
     /// 本窗口只覆盖了一部分（进程启动 / 读表竞态）；`partial_reason` 说原因。
     pub partial: bool,
     pub partial_reason: Option<String>,
+    /// 连接来源（v2）：`endpoint` / `forwarded` / `unknown`；v1 历史行恒 `unknown`。
+    pub traffic_role: String,
+    /// 发起方（v2）：`local` / `remote` / `unknown`；v1 历史行恒 `unknown`。
+    pub instigated_by: String,
+    /// 发起握手包方向（v2）：`in` / `out` / `unknown`；v1 历史行恒 `unknown`。
+    pub initiated_direction: String,
+    /// 握手证据包的规范标志串（`syn` / `syn+ack`）；无证据为 `null`。
+    pub tcp_flags: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -325,6 +431,12 @@ pub struct FlowAggregateQuery {
     pub limit: usize,
     /// 时间桶宽度（秒）。
     pub bucket_seconds: i64,
+    /// 连接来源筛选（v2）：`endpoint` / `forwarded` / `unknown`。
+    pub traffic_role: Option<String>,
+    /// 发起方筛选（v2）：`local` / `remote` / `unknown`。
+    pub instigated_by: Option<String>,
+    /// 发起握手包方向筛选（v2）：`in` / `out` / `unknown`。
+    pub initiated_direction: Option<String>,
 }
 
 /// 图上的一条边：一台主机与一个对端（协议 + 对端端口）的聚合。
@@ -346,7 +458,10 @@ pub struct FlowEdgeRow {
     pub windows_out: i64,
     pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
-    /// v2 预留（`local` / `remote` / `unknown`）；v1 恒为 `unknown`。
+    /// 边级发起方：聚合自记录 `instigated_by`。
+    ///
+    /// 只出现同一侧（全 `local` 或全 `remote`）才给出该侧；两侧都出现过（五元组复用 /
+    /// 不同连接聚合到同一条边）或全是 `unknown`（含 v1 历史行）时为 `unknown`。
     pub initiator: String,
 }
 
@@ -424,6 +539,10 @@ mod tests {
             dropped: 0,
             partial: None,
             partial_reason: None,
+            traffic_role: None,
+            instigated_by: None,
+            initiated_direction: None,
+            tcp_flags: None,
         }
     }
 
@@ -436,8 +555,93 @@ mod tests {
     fn an_unknown_record_schema_is_rejected() {
         // 版本闸门：加字段必须升版本，不能悄悄改 v1 的语义。
         let mut item = record();
-        item.record_schema = "wist.host_flow/v2".to_string();
+        item.record_schema = "wist.host_flow/v9".to_string();
         assert_eq!(item.validate(), Err("unsupported_record_schema"));
+    }
+
+    fn v2_record() -> FlowRecordIn {
+        let mut item = record();
+        item.record_schema = RECORD_SCHEMA_V2.to_string();
+        item.traffic_role = Some("endpoint".to_string());
+        item.instigated_by = Some("local".to_string());
+        item.initiated_direction = Some("out".to_string());
+        item.tcp_flags = Some("syn".to_string());
+        item
+    }
+
+    #[test]
+    fn v2_validates_and_maps_to_the_same_planes() {
+        let item = v2_record();
+        item.validate().expect("v2 valid");
+        assert_eq!(item.plane(), Some(FlowPlane::Internet));
+        let row = item.to_row();
+        assert_eq!(row.traffic_role, "endpoint");
+        assert_eq!(row.instigated_by, "local");
+        assert_eq!(row.initiated_direction, "out");
+        assert_eq!(row.tcp_flags.as_deref(), Some("syn"));
+
+        let mut nic = v2_record();
+        nic.record_schema = RECORD_SCHEMA_NIC_V2.to_string();
+        assert_eq!(nic.plane(), Some(FlowPlane::Full));
+        nic.validate().expect("nic v2 valid");
+
+        // v1 历史行：缺来源字段 → 读侧归 `unknown`。
+        let row = record().to_row();
+        assert_eq!(row.traffic_role, ORIGIN_UNKNOWN);
+        assert_eq!(row.instigated_by, ORIGIN_UNKNOWN);
+        assert_eq!(row.initiated_direction, ORIGIN_UNKNOWN);
+        assert!(row.tcp_flags.is_none());
+    }
+
+    #[test]
+    fn v2_requires_origin_fields_and_closed_sets() {
+        let mut missing = v2_record();
+        missing.instigated_by = None;
+        assert_eq!(missing.validate(), Err("missing_origin_fields"));
+
+        let mut role = v2_record();
+        role.traffic_role = Some("nat".to_string());
+        assert_eq!(role.validate(), Err("invalid_traffic_role"));
+
+        let mut instigated = v2_record();
+        instigated.instigated_by = Some("peer".to_string());
+        assert_eq!(instigated.validate(), Err("invalid_instigated_by"));
+
+        let mut initiated = v2_record();
+        initiated.initiated_direction = Some("both".to_string());
+        assert_eq!(initiated.validate(), Err("invalid_initiated_direction"));
+
+        let mut flags = v2_record();
+        flags.tcp_flags = Some("syn+ack+psh".to_string());
+        assert_eq!(flags.validate(), Err("invalid_tcp_flags"));
+    }
+
+    #[test]
+    fn non_endpoint_roles_cannot_claim_an_instigator() {
+        for role in ["forwarded", "unknown"] {
+            let mut item = v2_record();
+            item.traffic_role = Some(role.to_string());
+            item.instigated_by = Some("local".to_string());
+            assert_eq!(
+                item.validate(),
+                Err("instigated_by_requires_endpoint_role"),
+                "{role}"
+            );
+
+            item.instigated_by = Some(ORIGIN_UNKNOWN.to_string());
+            item.validate().expect("forwarded/unknown must be unknown");
+        }
+    }
+
+    #[test]
+    fn v1_cannot_carry_origin_fields() {
+        let mut item = record();
+        item.traffic_role = Some("endpoint".to_string());
+        assert_eq!(item.validate(), Err("origin_fields_require_v2"));
+
+        let mut item = record();
+        item.tcp_flags = Some("syn".to_string());
+        assert_eq!(item.validate(), Err("origin_fields_require_v2"));
     }
 
     /// 两个面是**两个闸门、同一套字段**：`record_schema` 决定平面，字段一个字不改。

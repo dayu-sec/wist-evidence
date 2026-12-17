@@ -33,6 +33,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::domain::internal_flow::{InternalFlowRecordIn, RECORD_SCHEMA_INTERNAL_V1};
 use crate::domain::{FlowRecordIn, MAX_RECORDS_PER_WRITE};
 
 use super::SinkState;
@@ -50,18 +51,66 @@ struct FlowSinkRecord {
 #[serde(untagged)]
 enum FlowBody {
     Text(String),
-    /// Boxed：`FlowRecordIn` 有 30 个字段（~600B），不装箱会让这个枚举整体变大
-    /// —— 而 `Text` 才是数据面**唯一**会走的那条路径。
-    Json(Box<FlowRecordIn>),
+    Json(serde_json::Value),
 }
 
 impl FlowBody {
-    fn into_record(self) -> Result<FlowRecordIn, serde_json::Error> {
+    fn into_value(self) -> Result<serde_json::Value, serde_json::Error> {
         match self {
             Self::Text(text) => serde_json::from_str(&text),
-            Self::Json(record) => Ok(*record),
+            Self::Json(value) => Ok(value),
         }
     }
+}
+
+/// 一条已解析的流记录：窗口聚合（host/nic v1/v2）或内网关注会话（internal_flow/v1）。
+enum ParsedFlowRecord {
+    Window(Box<FlowRecordIn>),
+    Internal(Box<InternalFlowRecordIn>),
+}
+
+impl ParsedFlowRecord {
+    fn from_value(value: serde_json::Value) -> Result<Self, String> {
+        let schema = value
+            .get("record_schema")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        // `wist.internal_flow/*` 统一定向到内网关注记录解析器：未知版本也能得到
+        // 稳定的 `unsupported_record_schema`，而不是“缺 start 字段”之类的结构错误。
+        if schema == RECORD_SCHEMA_INTERNAL_V1
+            || schema == "wist.internal_flow"
+            || schema.starts_with("wist.internal_flow/")
+        {
+            serde_json::from_value::<InternalFlowRecordIn>(value)
+                .map(|record| Self::Internal(Box::new(record)))
+                .map_err(|err| format!("body is not an InternalFlowRecord: {err}"))
+        } else {
+            serde_json::from_value::<FlowRecordIn>(value)
+                .map(|record| Self::Window(Box::new(record)))
+                .map_err(|err| format!("body is not a HostFlowRecord: {err}"))
+        }
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Window(record) => record.validate(),
+            Self::Internal(record) => record.validate(),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Window(record) => record.describe(),
+            Self::Internal(record) => record.describe(),
+        }
+    }
+}
+
+/// 同一客户本批里的两类记录（分别写两张表；任一校验失败整批不写）。
+#[derive(Default)]
+struct TenantBatch {
+    window: Vec<FlowRecordIn>,
+    internal: Vec<InternalFlowRecordIn>,
 }
 
 pub async fn write_flows(
@@ -116,15 +165,20 @@ pub async fn write_flows(
     // 逐条校验 + 按客户分组（一批理论上只属于一个客户，但不为此拒绝整批：
     // 混批时按客户各写各的）。
     let mut failures = Vec::new();
-    let mut by_tenant: BTreeMap<String, Vec<FlowRecordIn>> = BTreeMap::new();
+    let mut by_tenant: BTreeMap<String, TenantBatch> = BTreeMap::new();
     for (index, (cust_id, body)) in records.into_iter().enumerate() {
         let cust_id = cust_id.trim().to_string();
-        let record = match body.into_record() {
+        let value = match body.into_value() {
+            Ok(value) => value,
+            Err(err) => {
+                failures.push(format!("record #{index}: body is not a flow record: {err}"));
+                continue;
+            }
+        };
+        let record = match ParsedFlowRecord::from_value(value) {
             Ok(record) => record,
             Err(err) => {
-                failures.push(format!(
-                    "record #{index}: body is not a HostFlowRecord: {err}"
-                ));
+                failures.push(format!("record #{index}: {err}"));
                 continue;
             }
         };
@@ -132,7 +186,11 @@ pub async fn write_flows(
             failures.push(format!("record #{index} ({}): {code}", record.describe()));
             continue;
         }
-        by_tenant.entry(cust_id).or_default().push(record);
+        let batch = by_tenant.entry(cust_id).or_default();
+        match record {
+            ParsedFlowRecord::Window(record) => batch.window.push(*record),
+            ParsedFlowRecord::Internal(record) => batch.internal.push(*record),
+        }
     }
     if !failures.is_empty() {
         // 整批不写：写一半会让"重试"变成部分覆盖，排查时对不上。
@@ -154,24 +212,22 @@ pub async fn write_flows(
                 Vec::new(),
             );
         };
-        match store.insert_batch(cust_id, batch).await {
-            Ok(outcome) => {
-                accepted += outcome.accepted;
-                partitions += outcome.partitions;
+        if !batch.window.is_empty() {
+            match store.insert_batch(cust_id, &batch.window).await {
+                Ok(outcome) => {
+                    accepted += outcome.accepted;
+                    partitions += outcome.partitions;
+                }
+                Err(error) => return upstream_write_failed(cust_id, error),
             }
-            Err(error) => {
-                // 细节（SQL / 连接串片段 / 表名）只进日志，不回给数据面。
-                log::error!("flow_write_failed: cust_id={cust_id} {error}");
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({
-                        "error": {
-                            "code": "flow_write_failed",
-                            "message": "internal error while storing the flow records",
-                        }
-                    })),
-                )
-                    .into_response();
+        }
+        if !batch.internal.is_empty() {
+            match store.insert_internal_batch(cust_id, &batch.internal).await {
+                Ok(outcome) => {
+                    accepted += outcome.accepted;
+                    partitions += outcome.partitions;
+                }
+                Err(error) => return upstream_write_failed(cust_id, error),
             }
         }
     }
@@ -182,6 +238,21 @@ pub async fn write_flows(
             "accepted": accepted,
             // 本次新建的分区数：只在第一次见到某一天时非 0，巡检时有用。
             "partitions": partitions,
+        })),
+    )
+        .into_response()
+}
+
+fn upstream_write_failed(cust_id: &str, error: crate::infra::FlowError) -> Response {
+    // 细节（SQL / 连接串片段 / 表名）只进日志，不回给数据面。
+    log::error!("flow_write_failed: cust_id={cust_id} {error}");
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({
+            "error": {
+                "code": "flow_write_failed",
+                "message": "internal error while storing the flow records",
+            }
         })),
     )
         .into_response()

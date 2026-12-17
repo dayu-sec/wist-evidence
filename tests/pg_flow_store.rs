@@ -16,10 +16,14 @@
 
 #![cfg(feature = "pg")]
 
-use wist_evidence::domain::{
-    FlowAggregateQuery, FlowPlane, FlowQuery, FlowRecordIn, RECORD_SCHEMA_NIC_V1, RECORD_SCHEMA_V1,
+use wist_evidence::domain::internal_flow::{
+    InternalFlowQuery, InternalFlowRecordIn, RECORD_SCHEMA_INTERNAL_V1,
 };
-use wist_evidence::infra::{FlowStore, PgFlowStore};
+use wist_evidence::domain::{
+    FlowAggregateQuery, FlowPlane, FlowQuery, FlowRecordIn, RECORD_SCHEMA_NIC_V1,
+    RECORD_SCHEMA_NIC_V2, RECORD_SCHEMA_V1, RECORD_SCHEMA_V2,
+};
+use wist_evidence::infra::{FlowStore, FlowWriteOutcome, PgFlowStore};
 
 fn database_url() -> Option<String> {
     std::env::var("EVIDENCE_TEST_PG_URL").ok()
@@ -60,6 +64,10 @@ fn record(start: i64, dst_port: &str) -> FlowRecordIn {
         dropped: 0,
         partial: None,
         partial_reason: None,
+        traffic_role: None,
+        instigated_by: None,
+        initiated_direction: None,
+        tcp_flags: None,
     }
 }
 
@@ -208,6 +216,9 @@ async fn the_two_planes_coexist_on_the_same_window() {
         bytes_gt: None,
         port: None,
         peer_port: None,
+        traffic_role: None,
+        instigated_by: None,
+        initiated_direction: None,
         plane,
     };
 
@@ -281,6 +292,9 @@ async fn queries_and_peer_rollups_work_across_partitions() {
         bytes_gt: None,
         port: None,
         peer_port: None,
+        traffic_role: None,
+        instigated_by: None,
+        initiated_direction: None,
         plane: None,
     };
     let rows = store.query(TENANT, &all, 10, None).await.expect("query");
@@ -412,6 +426,9 @@ async fn aggregate_edges_and_buckets_work_across_partitions() {
         protocol: None,
         port: None,
         peer_port: None,
+        traffic_role: None,
+        instigated_by: None,
+        initiated_direction: None,
         since,
         until,
         exclude: Vec::new(),
@@ -496,4 +513,377 @@ async fn aggregate_edges_and_buckets_work_across_partitions() {
     assert_eq!(page.total_edges, 0);
     assert!(page.edges.is_empty());
     assert!(page.buckets.is_empty());
+}
+
+/// v2 来源字段的真机契约：两张表的列都能落/读，筛选与聚合 `initiator` 在 SQL 侧成立，
+/// v1 历史行经迁移默认值归 `unknown`（不是 NULL、也不被当成 local）。
+#[tokio::test]
+#[ignore = "需要真 PG：设置 EVIDENCE_TEST_PG_URL"]
+async fn v2_origin_columns_persist_and_filter_on_both_tables() {
+    let Some(url) = database_url() else {
+        eprintln!("skip: EVIDENCE_TEST_PG_URL not set");
+        return;
+    };
+    let index = wist_evidence::infra::PgIndex::connect(&url)
+        .await
+        .expect("connect");
+    index.migrate().await.expect("migrate");
+    let store = PgFlowStore::from_pool(index.pool().clone());
+    let tenant = format!(
+        "c-v2-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    );
+
+    let mut local = record(1_789_470_120, "443");
+    local.record_schema = RECORD_SCHEMA_V2.to_string();
+    local.traffic_role = Some("endpoint".to_string());
+    local.instigated_by = Some("local".to_string());
+    local.initiated_direction = Some("out".to_string());
+    local.tcp_flags = Some("syn".to_string());
+
+    let mut forwarded = record(1_789_470_120, "80");
+    forwarded.record_schema = RECORD_SCHEMA_NIC_V2.to_string();
+    forwarded.traffic_role = Some("forwarded".to_string());
+    forwarded.instigated_by = Some("unknown".to_string());
+    forwarded.initiated_direction = Some("out".to_string());
+
+    // v1 历史行（没有来源字段）：列默认值应为 `unknown`。
+    let v1 = record(1_789_470_120, "8443");
+
+    store
+        .insert_batch(&tenant, &[local, forwarded, v1])
+        .await
+        .expect("insert v2 + v1");
+
+    let since = chrono::DateTime::from_timestamp(1_789_470_000, 0).expect("since");
+    let until = chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until");
+    let filter = |plane, role: Option<&str>, instigated: Option<&str>| FlowQuery {
+        host_id: None,
+        peer: None,
+        direction: None,
+        protocol: None,
+        since,
+        until,
+        exclude: Vec::new(),
+        bytes_gt: None,
+        port: None,
+        peer_port: None,
+        traffic_role: role.map(str::to_string),
+        instigated_by: instigated.map(str::to_string),
+        initiated_direction: None,
+        plane,
+    };
+
+    let all = store
+        .query(&tenant, &filter(None, None, None), 10, None)
+        .await
+        .expect("all");
+    assert_eq!(all.len(), 3);
+    let by_port = |port: &str| all.iter().find(|row| row.dstport == port).expect(port);
+    assert_eq!(by_port("443").instigated_by, "local");
+    assert_eq!(by_port("443").tcp_flags.as_deref(), Some("syn"));
+    assert_eq!(by_port("80").traffic_role, "forwarded");
+    assert!(by_port("80").tcp_flags.is_none());
+    assert_eq!(by_port("8443").traffic_role, "unknown");
+    assert_eq!(by_port("8443").instigated_by, "unknown");
+    assert_eq!(by_port("8443").initiated_direction, "unknown");
+
+    let forwarded_only = store
+        .query(&tenant, &filter(None, Some("forwarded"), None), 10, None)
+        .await
+        .expect("forwarded");
+    assert_eq!(forwarded_only.len(), 1);
+    assert_eq!(forwarded_only[0].dstport, "80");
+
+    let local_only = store
+        .query(&tenant, &filter(None, None, Some("local")), 10, None)
+        .await
+        .expect("local");
+    assert_eq!(local_only.len(), 1);
+    assert_eq!(local_only[0].dstport, "443");
+
+    let unknown_only = store
+        .query(&tenant, &filter(None, None, Some("unknown")), 10, None)
+        .await
+        .expect("unknown");
+    assert_eq!(unknown_only.len(), 2, "forwarded + v1 历史行归 unknown");
+
+    let aggregate = |plane| FlowAggregateQuery {
+        host_id: None,
+        peer: None,
+        direction: None,
+        protocol: None,
+        port: None,
+        peer_port: None,
+        since,
+        until,
+        exclude: Vec::new(),
+        plane,
+        min_bytes: 0,
+        limit: 10,
+        bucket_seconds: 300,
+        traffic_role: None,
+        instigated_by: None,
+        initiated_direction: None,
+    };
+    let internet = store
+        .aggregate(&tenant, &aggregate(FlowPlane::Internet))
+        .await
+        .expect("aggregate internet");
+    assert_eq!(internet.edges.len(), 2);
+    assert_eq!(
+        internet
+            .edges
+            .iter()
+            .find(|edge| edge.peer_port == "443")
+            .expect("443 edge")
+            .initiator,
+        "local"
+    );
+    assert_eq!(
+        internet
+            .edges
+            .iter()
+            .find(|edge| edge.peer_port == "8443")
+            .expect("8443 edge")
+            .initiator,
+        "unknown"
+    );
+    let full = store
+        .aggregate(&tenant, &aggregate(FlowPlane::Full))
+        .await
+        .expect("aggregate full");
+    assert_eq!(full.edges.len(), 1);
+    assert_eq!(
+        full.edges[0].initiator, "unknown",
+        "forwarded 不得给出 local/remote"
+    );
+}
+
+/// 内网关注会话表的真机契约：按 `first_seen` 建分区、重发覆盖、筛选与分页在 SQL 侧成立。
+#[tokio::test]
+#[ignore = "需要真 PG：设置 EVIDENCE_TEST_PG_URL"]
+async fn internal_flow_sessions_partition_store_and_filter() {
+    let Some(url) = database_url() else {
+        eprintln!("skip: EVIDENCE_TEST_PG_URL not set");
+        return;
+    };
+    let index = wist_evidence::infra::PgIndex::connect(&url)
+        .await
+        .expect("connect");
+    index.migrate().await.expect("migrate");
+    let store = PgFlowStore::from_pool(index.pool().clone());
+    let tenant = format!(
+        "c-internal-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    );
+
+    let internal = |first_seen: i64,
+                    direction: &str,
+                    src: &str,
+                    dst: &str,
+                    role: &str,
+                    instigated: &str|
+     -> InternalFlowRecordIn {
+        InternalFlowRecordIn {
+            record_schema: RECORD_SCHEMA_INTERNAL_V1.to_string(),
+            source: "host_ebpf".to_string(),
+            coverage: "host_partial".to_string(),
+            capture: "tc_egress".to_string(),
+            collector_instance_id: "agent-host-1".to_string(),
+            host_id: "host-1".to_string(),
+            host_name: Some("vm-web-01".to_string()),
+            kernel: Some("6.8.0".to_string()),
+            ifname: "eth0".to_string(),
+            ifindex: 2,
+            if_mac: None,
+            local_addrs: vec!["10.118.0.14".to_string()],
+            rule_id: "internal-watch".to_string(),
+            traffic_role: role.to_string(),
+            instigated_by: instigated.to_string(),
+            initiated_direction: if instigated == "unknown" {
+                "unknown".to_string()
+            } else {
+                "out".to_string()
+            },
+            tcp_flags: if instigated == "unknown" {
+                None
+            } else {
+                Some("syn".to_string())
+            },
+            direction: direction.to_string(),
+            protocol: "6".to_string(),
+            srcaddr: src.to_string(),
+            dstaddr: dst.to_string(),
+            srcport: "50000".to_string(),
+            dstport: "22".to_string(),
+            icmp_type: None,
+            icmp_code: None,
+            first_seen,
+            last_seen: first_seen + 60,
+            packets: 13,
+            bytes: 1460,
+            wire_bytes: None,
+            wire_bytes_source: "unavailable".to_string(),
+            skb_count: Some(4),
+            gso_skb_count: Some(1),
+            truncated: false,
+            dropped: 0,
+            partial: None,
+            partial_reason: None,
+        }
+    };
+
+    let local = internal(
+        1_789_470_120,
+        "out",
+        "10.0.0.1",
+        "10.0.0.20",
+        "endpoint",
+        "local",
+    );
+    let forwarded = internal(
+        1_789_470_240,
+        "out",
+        "10.0.0.3",
+        "10.0.0.30",
+        "forwarded",
+        "unknown",
+    );
+    // 另一 UTC 日：验证分区按天按需创建。
+    let next_day = internal(
+        1_789_556_520,
+        "out",
+        "10.0.0.1",
+        "10.0.0.40",
+        "endpoint",
+        "local",
+    );
+    let first = store
+        .insert_internal_batch(&tenant, &[local.clone(), forwarded.clone(), next_day])
+        .await
+        .expect("insert");
+    assert_eq!(first.accepted, 3);
+    assert!(first.partitions >= 2, "两天应当各建一个分区");
+
+    // 空批直接返回，不执行空 SQL。
+    let empty = store
+        .insert_internal_batch(&tenant, &[])
+        .await
+        .expect("empty");
+    assert_eq!(empty, FlowWriteOutcome::default());
+
+    // 同键重发覆盖：bytes 饱和成 i64::MAX（不能回绕成负数），行数不增。
+    let mut updated = local;
+    updated.bytes = u64::MAX;
+    let second = store
+        .insert_internal_batch(&tenant, &[updated])
+        .await
+        .expect("resend");
+    assert_eq!(second.accepted, 1);
+    assert_eq!(second.partitions, 0, "分区已存在");
+
+    let since = chrono::DateTime::from_timestamp(1_789_470_000, 0).expect("since");
+    let until = chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until");
+    let query = |rule: Option<&str>, role: Option<&str>| InternalFlowQuery {
+        host_id: None,
+        rule_id: rule.map(str::to_string),
+        peer: None,
+        direction: None,
+        protocol: None,
+        port: None,
+        peer_port: None,
+        exclude: Vec::new(),
+        traffic_role: role.map(str::to_string),
+        instigated_by: None,
+        initiated_direction: None,
+        since,
+        until,
+    };
+    let all = store
+        .query_internal(&tenant, &query(None, None), 10, None)
+        .await
+        .expect("query all");
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].rule_id, "internal-watch");
+    assert_eq!(
+        all.iter()
+            .find(|row| row.traffic_role == "endpoint")
+            .unwrap()
+            .bytes,
+        i64::MAX,
+        "重发覆盖 + u64 饱和"
+    );
+    assert!(all[0].first_seen.timestamp() >= all[1].first_seen.timestamp());
+
+    let forwarded_only = store
+        .query_internal(&tenant, &query(None, Some("forwarded")), 10, None)
+        .await
+        .expect("forwarded");
+    assert_eq!(forwarded_only.len(), 1);
+    assert_eq!(forwarded_only[0].instigated_by, "unknown");
+
+    let by_rule = store
+        .query_internal(
+            &tenant,
+            &query(Some("internal-watch"), Some("endpoint")),
+            10,
+            None,
+        )
+        .await
+        .expect("rule + role");
+    assert_eq!(by_rule.len(), 1);
+    assert_eq!(by_rule[0].instigated_by, "local");
+
+    let by_local = store
+        .query_internal(
+            &tenant,
+            &InternalFlowQuery {
+                instigated_by: Some("local".to_string()),
+                ..query(None, None)
+            },
+            10,
+            None,
+        )
+        .await
+        .expect("instigated_by");
+    assert_eq!(by_local.len(), 1);
+
+    // 另一天的分区也能查到（时间窗按会话重叠）。
+    let next_day = store
+        .query_internal(
+            &tenant,
+            &InternalFlowQuery {
+                since: chrono::DateTime::from_timestamp(1_789_556_000, 0).expect("since"),
+                until: chrono::DateTime::from_timestamp(1_789_557_000, 0).expect("until"),
+                ..query(None, None)
+            },
+            10,
+            None,
+        )
+        .await
+        .expect("next day");
+    assert_eq!(next_day.len(), 1);
+    assert_eq!(next_day[0].dstaddr, "10.0.0.40");
+
+    // 分页 + 统计计数包含会话记录。
+    let page1 = store
+        .query_internal(&tenant, &query(None, None), 1, None)
+        .await
+        .expect("page1");
+    assert_eq!(page1.len(), 1);
+    let page2 = store
+        .query_internal(&tenant, &query(None, None), 1, Some("1"))
+        .await
+        .expect("page2");
+    assert_eq!(page2.len(), 1);
+    assert_ne!(page1[0].first_seen, page2[0].first_seen);
+    let stats = store.stats(&tenant).await.expect("stats");
+    assert_eq!(stats.total, 4, "两次写入各累加 accepted（3 + 1）");
 }

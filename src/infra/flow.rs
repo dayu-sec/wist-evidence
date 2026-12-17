@@ -17,7 +17,10 @@ use chrono::{DateTime, Utc};
 
 use crate::domain::flow::{
     FlowAggregatePage, FlowAggregateQuery, FlowBucketRow, FlowCoverage, FlowEdgeRow, FlowPeerRow,
-    FlowPlane, FlowQuery, FlowRecordIn, FlowRow,
+    FlowPlane, FlowQuery, FlowRecordIn, FlowRow, ORIGIN_UNKNOWN,
+};
+use crate::domain::internal_flow::{
+    InternalFlowQuery, InternalFlowRecordIn, InternalFlowRow, RECORD_SCHEMA_INTERNAL_V1,
 };
 
 #[derive(Debug)]
@@ -63,6 +66,22 @@ pub trait FlowStore: Send + Sync {
         tenant_id: &str,
         records: &[FlowRecordIn],
     ) -> Result<FlowWriteOutcome, FlowError>;
+
+    /// 批量写入内网关注会话记录（`wist.internal_flow/v1`）。
+    async fn insert_internal_batch(
+        &self,
+        tenant_id: &str,
+        records: &[InternalFlowRecordIn],
+    ) -> Result<FlowWriteOutcome, FlowError>;
+
+    /// 内网关注会话的时间倒序查询（按时间窗重叠：`last_seen >= since && first_seen < until`）。
+    async fn query_internal(
+        &self,
+        tenant_id: &str,
+        filter: &InternalFlowQuery,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Vec<InternalFlowRow>, FlowError>;
 
     /// 累计写入条数 + 最后一次入库时间（看板用）。PG 实现 O(1)，不扫分区表。
     async fn stats(&self, tenant_id: &str) -> Result<FlowStoreStats, FlowError>;
@@ -112,6 +131,36 @@ fn reject_unknown_schemas(records: &[FlowRecordIn]) -> Result<(), FlowError> {
     }
 }
 
+/// 同上：内网关注会话只认 `wist.internal_flow/v1`。
+fn reject_unknown_internal_schemas(records: &[InternalFlowRecordIn]) -> Result<(), FlowError> {
+    match records
+        .iter()
+        .find(|record| record.record_schema != RECORD_SCHEMA_INTERNAL_V1)
+    {
+        Some(record) => Err(FlowError::Backend(format!(
+            "unsupported internal flow record_schema {:?} reached the store",
+            record.record_schema
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// 内网关注会话的来源字段筛选：`None` 不过滤；缺失归 `unknown`。
+fn internal_origin_matches(value: &str, filter: Option<&str>) -> bool {
+    match filter {
+        None => true,
+        Some(filter) => value == filter,
+    }
+}
+
+fn internal_peer_port_matches(record: &InternalFlowRecordIn, port: &str) -> bool {
+    if record.direction == "out" {
+        record.dstport == port
+    } else {
+        record.srcport == port
+    }
+}
+
 /// 端口筛选：源或宿任一侧命中。
 fn port_matches(record: &FlowRecordIn, port: &str) -> bool {
     record.srcport == port || record.dstport == port
@@ -131,6 +180,14 @@ fn timestamp_or_epoch(seconds: i64) -> DateTime<Utc> {
         .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"))
 }
 
+/// 来源字段筛选：`None` 不过滤；缺失（v1 历史行）归 `unknown`。
+fn origin_matches(value: Option<&str>, filter: Option<&str>) -> bool {
+    match filter {
+        None => true,
+        Some(filter) => value.unwrap_or(ORIGIN_UNKNOWN) == filter,
+    }
+}
+
 /// 一条边在内存里的累加器（只测试用）。
 #[derive(Default)]
 struct EdgeAccum {
@@ -147,6 +204,19 @@ struct EdgeAccum {
     windows_out: i64,
     first_seen: i64,
     last_seen: i64,
+    saw_local: bool,
+    saw_remote: bool,
+}
+
+impl EdgeAccum {
+    /// 与 PG 的 `bool_or` 表达式同口径：只出现同一侧才给出该侧，冲突/无证据归 `unknown`。
+    fn initiator(&self) -> &'static str {
+        match (self.saw_local, self.saw_remote) {
+            (true, false) => "local",
+            (false, true) => "remote",
+            _ => ORIGIN_UNKNOWN,
+        }
+    }
 }
 
 /// 一个时间桶在内存里的累加器。
@@ -169,6 +239,7 @@ struct BucketAccum {
 #[derive(Debug, Default)]
 pub struct MemoryFlowStore {
     rows: Mutex<BTreeMap<String, FlowRecordIn>>,
+    internal_rows: Mutex<BTreeMap<String, InternalFlowRecordIn>>,
 }
 
 impl MemoryFlowStore {
@@ -192,6 +263,25 @@ impl MemoryFlowStore {
             record.icmp_type.as_deref().unwrap_or(""),
             record.icmp_code.as_deref().unwrap_or(""),
             record.start
+        )
+    }
+
+    fn internal_key(tenant_id: &str, record: &InternalFlowRecordIn) -> String {
+        // 会话幂等键：同一会话重发是覆盖；`first_seen` 进键，避免五元组复用把新旧会话合并。
+        format!(
+            "{tenant_id}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            record.collector_instance_id,
+            record.ifname,
+            record.rule_id,
+            record.direction,
+            record.protocol,
+            record.srcaddr,
+            record.srcport,
+            record.dstaddr,
+            record.dstport,
+            record.icmp_type.as_deref().unwrap_or(""),
+            record.icmp_code.as_deref().unwrap_or(""),
+            record.first_seen
         )
     }
 }
@@ -222,6 +312,32 @@ impl FlowStore for MemoryFlowStore {
         })
     }
 
+    async fn insert_internal_batch(
+        &self,
+        tenant_id: &str,
+        records: &[InternalFlowRecordIn],
+    ) -> Result<FlowWriteOutcome, FlowError> {
+        reject_unknown_internal_schemas(records)?;
+        if records.is_empty() {
+            return Ok(FlowWriteOutcome::default());
+        }
+        let mut rows = self
+            .internal_rows
+            .lock()
+            .expect("internal flow store poisoned");
+        let mut accepted = 0;
+        for record in records {
+            let key = Self::internal_key(tenant_id, record);
+            if rows.insert(key, record.clone()).is_none() {
+                accepted += 1;
+            }
+        }
+        Ok(FlowWriteOutcome {
+            accepted,
+            partitions: 0,
+        })
+    }
+
     async fn stats(&self, tenant_id: &str) -> Result<FlowStoreStats, FlowError> {
         // 内存后端没有 `ingested_at`，用记录里最新的窗口开始时间当「最后一次」：
         // 它只用于测试 / 未编 pg 的部署，语义上够回答「有没有在进来」。
@@ -236,10 +352,124 @@ impl FlowStore for MemoryFlowStore {
             total += 1;
             last_start = Some(last_start.map_or(record.start, |at| at.max(record.start)));
         }
+        drop(rows);
+        let internal = self
+            .internal_rows
+            .lock()
+            .expect("internal flow store poisoned");
+        for (key, record) in internal.iter() {
+            if !key.starts_with(&prefix) {
+                continue;
+            }
+            total += 1;
+            last_start = Some(last_start.map_or(record.first_seen, |at| at.max(record.first_seen)));
+        }
         Ok(FlowStoreStats {
             total,
             last_at_ms: last_start.map(|seconds| seconds * 1000),
         })
+    }
+
+    async fn query_internal(
+        &self,
+        tenant_id: &str,
+        filter: &InternalFlowQuery,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Vec<InternalFlowRow>, FlowError> {
+        let offset: usize = cursor.and_then(|raw| raw.parse().ok()).unwrap_or(0);
+        let prefix = format!("{tenant_id}|");
+        let rows = self
+            .internal_rows
+            .lock()
+            .expect("internal flow store poisoned");
+        let mut matched: Vec<&InternalFlowRecordIn> = rows
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, record)| record)
+            .filter(|record| {
+                record.last_seen >= filter.since.timestamp()
+                    && record.first_seen < filter.until.timestamp()
+            })
+            .filter(|record| {
+                filter
+                    .host_id
+                    .as_deref()
+                    .is_none_or(|host| record.host_id == host)
+            })
+            .filter(|record| {
+                filter
+                    .rule_id
+                    .as_deref()
+                    .is_none_or(|rule| record.rule_id == rule)
+            })
+            .filter(|record| {
+                filter
+                    .direction
+                    .as_deref()
+                    .is_none_or(|direction| record.direction == direction)
+            })
+            .filter(|record| {
+                filter
+                    .protocol
+                    .as_deref()
+                    .is_none_or(|protocol| record.protocol == protocol)
+            })
+            .filter(|record| {
+                filter
+                    .peer
+                    .as_deref()
+                    .is_none_or(|peer| record.srcaddr == peer || record.dstaddr == peer)
+            })
+            .filter(|record| {
+                filter
+                    .port
+                    .as_deref()
+                    .is_none_or(|port| record.srcport == port || record.dstport == port)
+            })
+            .filter(|record| {
+                filter
+                    .peer_port
+                    .as_deref()
+                    .is_none_or(|port| internal_peer_port_matches(record, port))
+            })
+            .filter(|record| {
+                !filter
+                    .exclude
+                    .iter()
+                    .any(|addr| record.srcaddr == *addr || record.dstaddr == *addr)
+            })
+            .filter(|record| {
+                internal_origin_matches(&record.traffic_role, filter.traffic_role.as_deref())
+            })
+            .filter(|record| {
+                internal_origin_matches(&record.instigated_by, filter.instigated_by.as_deref())
+            })
+            .filter(|record| {
+                internal_origin_matches(
+                    &record.initiated_direction,
+                    filter.initiated_direction.as_deref(),
+                )
+            })
+            .collect();
+        matched.sort_by(|left, right| {
+            right
+                .first_seen
+                .cmp(&left.first_seen)
+                .then_with(|| left.host_id.cmp(&right.host_id))
+                .then_with(|| left.direction.cmp(&right.direction))
+                .then_with(|| left.protocol.cmp(&right.protocol))
+                .then_with(|| left.srcaddr.cmp(&right.srcaddr))
+                .then_with(|| left.srcport.cmp(&right.srcport))
+                .then_with(|| left.dstaddr.cmp(&right.dstaddr))
+                .then_with(|| left.dstport.cmp(&right.dstport))
+        });
+        Ok(matched
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|record| record.to_row())
+            .collect())
     }
 
     async fn query(
@@ -305,6 +535,24 @@ impl FlowStore for MemoryFlowStore {
                     .plane
                     .is_none_or(|plane| record.plane() == Some(plane))
             })
+            .filter(|record| {
+                origin_matches(
+                    record.traffic_role.as_deref(),
+                    filter.traffic_role.as_deref(),
+                )
+            })
+            .filter(|record| {
+                origin_matches(
+                    record.instigated_by.as_deref(),
+                    filter.instigated_by.as_deref(),
+                )
+            })
+            .filter(|record| {
+                origin_matches(
+                    record.initiated_direction.as_deref(),
+                    filter.initiated_direction.as_deref(),
+                )
+            })
             .filter(|record| filter.bytes_gt.is_none_or(|minimum| record.bytes > minimum))
             .collect();
         matched.sort_by(|left, right| {
@@ -315,8 +563,9 @@ impl FlowStore for MemoryFlowStore {
                 .then_with(|| left.direction.cmp(&right.direction))
                 .then_with(|| left.protocol.cmp(&right.protocol))
                 .then_with(|| left.srcaddr.cmp(&right.srcaddr))
-                .then_with(|| left.dstaddr.cmp(&right.dstaddr))
                 .then_with(|| left.srcport.cmp(&right.srcport))
+                .then_with(|| left.dstaddr.cmp(&right.dstaddr))
+                .then_with(|| left.dstport.cmp(&right.dstport))
         });
         Ok(matched
             .into_iter()
@@ -465,6 +714,18 @@ impl FlowStore for MemoryFlowStore {
             {
                 continue;
             }
+            if !origin_matches(
+                record.traffic_role.as_deref(),
+                query.traffic_role.as_deref(),
+            ) || !origin_matches(
+                record.instigated_by.as_deref(),
+                query.instigated_by.as_deref(),
+            ) || !origin_matches(
+                record.initiated_direction.as_deref(),
+                query.initiated_direction.as_deref(),
+            ) {
+                continue;
+            }
 
             if record.truncated {
                 coverage.truncated_windows += 1;
@@ -498,6 +759,11 @@ impl FlowStore for MemoryFlowStore {
             edge.host_name = std::cmp::max(edge.host_name.take(), record.host_name.clone());
             edge.first_seen = edge.first_seen.min(record.start);
             edge.last_seen = edge.last_seen.max(record.start);
+            match record.instigated_by.as_deref().unwrap_or(ORIGIN_UNKNOWN) {
+                "local" => edge.saw_local = true,
+                "remote" => edge.saw_remote = true,
+                _ => {}
+            }
             // 与 `FlowRecordIn::to_row` 同一条饱和纪律：极端 u64 不能回绕成负数。
             let bytes = i64::try_from(record.bytes).unwrap_or(i64::MAX);
             let packets = i64::try_from(record.packets).unwrap_or(i64::MAX);
@@ -527,21 +793,24 @@ impl FlowStore for MemoryFlowStore {
         let threshold = i64::try_from(query.min_bytes).unwrap_or(i64::MAX);
         let mut edge_rows: Vec<FlowEdgeRow> = edges
             .into_values()
-            .map(|edge| FlowEdgeRow {
-                host_id: edge.host_id,
-                host_name: edge.host_name,
-                peer_addr: edge.peer_addr,
-                protocol: edge.protocol,
-                peer_port: edge.peer_port,
-                bytes_in: edge.bytes_in,
-                bytes_out: edge.bytes_out,
-                packets_in: edge.packets_in,
-                packets_out: edge.packets_out,
-                windows_in: edge.windows_in,
-                windows_out: edge.windows_out,
-                first_seen: timestamp_or_epoch(edge.first_seen),
-                last_seen: timestamp_or_epoch(edge.last_seen),
-                initiator: "unknown".to_string(),
+            .map(|edge| {
+                let initiator = edge.initiator().to_string();
+                FlowEdgeRow {
+                    host_id: edge.host_id,
+                    host_name: edge.host_name,
+                    peer_addr: edge.peer_addr,
+                    protocol: edge.protocol,
+                    peer_port: edge.peer_port,
+                    bytes_in: edge.bytes_in,
+                    bytes_out: edge.bytes_out,
+                    packets_in: edge.packets_in,
+                    packets_out: edge.packets_out,
+                    windows_in: edge.windows_in,
+                    windows_out: edge.windows_out,
+                    first_seen: timestamp_or_epoch(edge.first_seen),
+                    last_seen: timestamp_or_epoch(edge.last_seen),
+                    initiator,
+                }
             })
             .collect();
         let total_bytes = |edge: &FlowEdgeRow| edge.bytes_in.saturating_add(edge.bytes_out);
@@ -605,8 +874,12 @@ mod pg {
         FlowAggregatePage, FlowAggregateQuery, FlowBucketRow, FlowCoverage, FlowEdgeRow,
         FlowPeerRow, FlowPlane, FlowQuery, FlowRecordIn, FlowRow,
     };
+    use crate::domain::internal_flow::{InternalFlowQuery, InternalFlowRecordIn, InternalFlowRow};
 
-    use super::{FlowError, FlowStore, FlowStoreStats, FlowWriteOutcome, reject_unknown_schemas};
+    use super::{
+        FlowError, FlowStore, FlowStoreStats, FlowWriteOutcome, reject_unknown_internal_schemas,
+        reject_unknown_schemas,
+    };
 
     #[derive(Debug)]
     pub struct PgFlowStore {
@@ -630,7 +903,8 @@ mod pg {
     fn flow_query_sql(plane: Option<FlowPlane>) -> String {
         const COLUMNS: &str = "host_id, host_name, ifname, direction, protocol, srcaddr, srcport, \
              dstaddr, dstport, icmp_type, icmp_code, window_start, window_seconds, packets, bytes, \
-             truncated, partial, partial_reason";
+             truncated, partial, partial_reason, traffic_role, instigated_by, initiated_direction, \
+             tcp_flags";
         const FILTERS: &str = "where tenant_id = $1 \
              and window_start >= $2 and window_start < $3 \
              and ($4::text is null or host_id = $4) \
@@ -641,7 +915,10 @@ mod pg {
              and ($11::bigint is null or bytes > $11) \
              and ($12::text is null or srcport = $12 or dstport = $12) \
              and ($13::text is null or (direction = 'out' and dstport = $13) \
-                  or (direction = 'in' and srcport = $13))";
+                  or (direction = 'in' and srcport = $13)) \
+             and ($14::text is null or traffic_role = $14) \
+             and ($15::text is null or instigated_by = $15) \
+             and ($16::text is null or initiated_direction = $16)";
         const ORDER: &str = "order by window_start desc, host_id, direction, protocol, \
              srcaddr, srcport, dstaddr, dstport limit $8 offset $9";
         match plane {
@@ -656,6 +933,93 @@ mod pg {
                  select 'full' as plane, {COLUMNS} from flow_nic_window {FILTERS}\
                  ) t {ORDER}"
             ),
+        }
+    }
+
+    /// 内网关注会话表（独立表，不参与 `flow_window` / `flow_nic_window` 的平面叠加）。
+    const INTERNAL_FLOW_TABLE: &str = "internal_flow_session";
+
+    /// 内网关注会话的查询 SQL（静态语句；所有筛选走可空绑定参数）。
+    fn internal_flow_query_sql() -> &'static str {
+        "select host_id, host_name, ifname, rule_id, direction, protocol, srcaddr, srcport, \
+                dstaddr, dstport, icmp_type, icmp_code, traffic_role, instigated_by, \
+                initiated_direction, tcp_flags, first_seen, last_seen, packets, bytes, truncated, \
+                dropped, partial, partial_reason \
+         from internal_flow_session \
+         where tenant_id = $1 \
+           and last_seen >= $2 and first_seen < $3 \
+           and ($4::text is null or host_id = $4) \
+           and ($5::text is null or rule_id = $5) \
+           and ($6::text is null or direction = $6) \
+           and ($7::text is null or protocol = $7) \
+           and ($8::text is null or srcaddr = $8 or dstaddr = $8) \
+           and not (srcaddr = any($9::text[]) or dstaddr = any($9::text[])) \
+           and ($10::text is null or srcport = $10 or dstport = $10) \
+           and ($11::text is null or (direction = 'out' and dstport = $11) \
+                or (direction = 'in' and srcport = $11)) \
+           and ($12::text is null or traffic_role = $12) \
+           and ($13::text is null or instigated_by = $13) \
+           and ($14::text is null or initiated_direction = $14) \
+         order by first_seen desc, host_id, direction, protocol, srcaddr, srcport, dstaddr, dstport \
+         limit $15 offset $16"
+    }
+
+    #[derive(Debug, sqlx::FromRow)]
+    struct InternalFlowRowDb {
+        host_id: String,
+        host_name: Option<String>,
+        ifname: String,
+        rule_id: String,
+        direction: String,
+        protocol: String,
+        srcaddr: String,
+        srcport: String,
+        dstaddr: String,
+        dstport: String,
+        icmp_type: String,
+        icmp_code: String,
+        traffic_role: String,
+        instigated_by: String,
+        initiated_direction: String,
+        tcp_flags: Option<String>,
+        first_seen: DateTime<Utc>,
+        last_seen: DateTime<Utc>,
+        packets: i64,
+        bytes: i64,
+        truncated: bool,
+        dropped: i32,
+        partial: bool,
+        partial_reason: Option<String>,
+    }
+
+    impl From<InternalFlowRowDb> for InternalFlowRow {
+        fn from(row: InternalFlowRowDb) -> Self {
+            Self {
+                host_id: row.host_id,
+                host_name: row.host_name,
+                ifname: row.ifname,
+                rule_id: row.rule_id,
+                direction: row.direction,
+                protocol: row.protocol,
+                srcaddr: row.srcaddr,
+                srcport: row.srcport,
+                dstaddr: row.dstaddr,
+                dstport: row.dstport,
+                icmp_type: non_empty(row.icmp_type),
+                icmp_code: non_empty(row.icmp_code),
+                traffic_role: row.traffic_role,
+                instigated_by: row.instigated_by,
+                initiated_direction: row.initiated_direction,
+                tcp_flags: row.tcp_flags,
+                first_seen: row.first_seen,
+                last_seen: row.last_seen,
+                packets: row.packets,
+                bytes: row.bytes,
+                truncated: row.truncated,
+                dropped: row.dropped,
+                partial: row.partial,
+                partial_reason: row.partial_reason,
+            }
         }
     }
 
@@ -762,6 +1126,10 @@ mod pg {
         truncated: bool,
         partial: bool,
         partial_reason: Option<String>,
+        traffic_role: String,
+        instigated_by: String,
+        initiated_direction: String,
+        tcp_flags: Option<String>,
     }
 
     fn non_empty(value: String) -> Option<String> {
@@ -790,6 +1158,10 @@ mod pg {
                 truncated: row.truncated,
                 partial: row.partial,
                 partial_reason: row.partial_reason,
+                traffic_role: row.traffic_role,
+                instigated_by: row.instigated_by,
+                initiated_direction: row.initiated_direction,
+                tcp_flags: row.tcp_flags,
             }
         }
     }
@@ -819,6 +1191,7 @@ mod pg {
         windows_out: i64,
         first_seen: DateTime<Utc>,
         last_seen: DateTime<Utc>,
+        initiator: String,
     }
 
     #[derive(Debug, sqlx::FromRow)]
@@ -844,7 +1217,7 @@ mod pg {
         partial_windows: i64,
     }
 
-    /// 聚合查询的公共筛选子句（占位符 $1..$10，两张表同构）。
+    /// 聚合查询的公共筛选子句（占位符 $1..$13，两张表同构）。
     const AGGREGATE_FILTERS: &str = "where tenant_id = $1 \
          and window_start >= $2 and window_start < $3 \
          and ($4::text is null or host_id = $4) \
@@ -854,7 +1227,10 @@ mod pg {
          and not (srcaddr = any($8::text[]) or dstaddr = any($8::text[])) \
          and ($9::text is null or srcport = $9 or dstport = $9) \
          and ($10::text is null or (direction = 'out' and dstport = $10) \
-              or (direction = 'in' and srcport = $10))";
+              or (direction = 'in' and srcport = $10)) \
+         and ($11::text is null or traffic_role = $11) \
+         and ($12::text is null or instigated_by = $12) \
+         and ($13::text is null or initiated_direction = $13)";
 
     impl From<FlowPeerRowDb> for FlowPeerRow {
         fn from(row: FlowPeerRowDb) -> Self {
@@ -910,6 +1286,9 @@ mod pg {
                     )
                     .bind(filter.port.as_deref())
                     .bind(filter.peer_port.as_deref())
+                    .bind(filter.traffic_role.as_deref())
+                    .bind(filter.instigated_by.as_deref())
+                    .bind(filter.initiated_direction.as_deref())
                     .fetch_all(&self.pool)
                     .await
                     .map_err(|err| FlowError::Backend(format!("query flow windows: {err}")))?;
@@ -976,9 +1355,17 @@ mod pg {
                         coalesce(sum(packets) filter (where direction = 'out'), 0)::bigint as packets_out, \
                         count(*) filter (where direction = 'in') as windows_in, \
                         count(*) filter (where direction = 'out') as windows_out, \
-                        min(window_start) as first_seen, max(window_start) as last_seen \
+                        min(window_start) as first_seen, max(window_start) as last_seen, \
+                        case \
+                          when bool_or(instigated_by = 'local') \
+                           and bool_or(instigated_by = 'remote') then 'unknown' \
+                          when bool_or(instigated_by = 'local') then 'local' \
+                          when bool_or(instigated_by = 'remote') then 'remote' \
+                          else 'unknown' \
+                        end as initiator \
                  from ( \
                    select host_id, host_name, protocol, direction, bytes, packets, window_start, \
+                          instigated_by, \
                           case when direction = 'out' then dstaddr else srcaddr end as peer_addr, \
                           case when direction = 'out' then dstport else srcport end as peer_port \
                    from {table} {AGGREGATE_FILTERS} \
@@ -989,7 +1376,7 @@ mod pg {
 
             let summary_sql = format!(
                 "select count(*) as total_edges, \
-                        count(*) filter (where (bytes_in + bytes_out) < $11) as hidden_edges \
+                        count(*) filter (where (bytes_in + bytes_out) < $14) as hidden_edges \
                  from ({grouped}) g"
             );
             let summary =
@@ -1004,6 +1391,9 @@ mod pg {
                     .bind(query.exclude.clone())
                     .bind(query.port.as_deref())
                     .bind(query.peer_port.as_deref())
+                    .bind(query.traffic_role.as_deref())
+                    .bind(query.instigated_by.as_deref())
+                    .bind(query.initiated_direction.as_deref())
                     .bind(min_bytes)
                     .fetch_one(&self.pool)
                     .await
@@ -1011,9 +1401,9 @@ mod pg {
 
             let edges_sql = format!(
                 "select * from ({grouped}) g \
-                 where (bytes_in + bytes_out) >= $11 \
+                 where (bytes_in + bytes_out) >= $14 \
                  order by (bytes_in + bytes_out) desc, host_id, peer_addr, protocol, peer_port \
-                 limit $12"
+                 limit $15"
             );
             let edges = sqlx::query_as::<_, FlowEdgeRowDb>(sqlx::AssertSqlSafe(edges_sql))
                 .bind(tenant_id)
@@ -1026,6 +1416,9 @@ mod pg {
                 .bind(query.exclude.clone())
                 .bind(query.port.as_deref())
                 .bind(query.peer_port.as_deref())
+                .bind(query.traffic_role.as_deref())
+                .bind(query.instigated_by.as_deref())
+                .bind(query.initiated_direction.as_deref())
                 .bind(min_bytes)
                 .bind(query.limit as i64)
                 .fetch_all(&self.pool)
@@ -1034,7 +1427,7 @@ mod pg {
 
             let buckets_sql = format!(
                 "select to_timestamp( \
-                            ((extract(epoch from window_start)::bigint / $11::bigint) * $11::bigint)::double precision \
+                            ((extract(epoch from window_start)::bigint / $14::bigint) * $14::bigint)::double precision \
                         ) as bucket_start, \
                         coalesce(sum(bytes) filter (where direction = 'in'), 0)::bigint as bytes_in, \
                         coalesce(sum(bytes) filter (where direction = 'out'), 0)::bigint as bytes_out, \
@@ -1056,6 +1449,9 @@ mod pg {
                 .bind(query.exclude.clone())
                 .bind(query.port.as_deref())
                 .bind(query.peer_port.as_deref())
+                .bind(query.traffic_role.as_deref())
+                .bind(query.instigated_by.as_deref())
+                .bind(query.initiated_direction.as_deref())
                 .bind(query.bucket_seconds.max(1))
                 .fetch_all(&self.pool)
                 .await
@@ -1077,6 +1473,9 @@ mod pg {
                 .bind(query.exclude.clone())
                 .bind(query.port.as_deref())
                 .bind(query.peer_port.as_deref())
+                .bind(query.traffic_role.as_deref())
+                .bind(query.instigated_by.as_deref())
+                .bind(query.initiated_direction.as_deref())
                 .fetch_one(&self.pool)
                 .await
                 .map_err(|err| FlowError::Backend(format!("aggregate flow coverage: {err}")))?;
@@ -1106,7 +1505,7 @@ mod pg {
                         windows_out: row.windows_out,
                         first_seen: row.first_seen,
                         last_seen: row.last_seen,
-                        initiator: "unknown".to_string(),
+                        initiator: row.initiator,
                     })
                     .collect(),
                 buckets: buckets
@@ -1164,12 +1563,15 @@ mod pg {
                      srcaddr, srcport, dstaddr, dstport, icmp_type, icmp_code, \
                      window_start, window_seconds, host_id, host_name, ifindex, if_mac, \
                      local_addrs, kernel, packets, bytes, wire_bytes, skb_count, gso_skb_count, \
-                     truncated, dropped, partial, partial_reason, coverage, source, capture) "
+                     truncated, dropped, partial, partial_reason, coverage, source, capture, \
+                     traffic_role, instigated_by, initiated_direction, tcp_flags) "
                 ));
 
                 builder.push_values(batch.iter(), |mut row, record| {
                     let window_start = DateTime::<Utc>::from_timestamp(record.start, 0)
                         .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"));
+                    let (traffic_role, instigated_by, initiated_direction, tcp_flags) =
+                        record.origin_values();
                     row.push_bind(tenant_id)
                         .push_bind(&record.collector_instance_id)
                         .push_bind(&record.ifname)
@@ -1189,18 +1591,34 @@ mod pg {
                         .push_bind(record.if_mac.as_deref())
                         .push_bind(Json(&record.local_addrs))
                         .push_bind(record.kernel.as_deref())
-                        .push_bind(record.packets as i64)
-                        .push_bind(record.bytes as i64)
-                        .push_bind(record.wire_bytes.map(|value| value as i64))
-                        .push_bind(record.skb_count.map(|value| value as i64))
-                        .push_bind(record.gso_skb_count.map(|value| value as i64))
+                        .push_bind(i64::try_from(record.packets).unwrap_or(i64::MAX))
+                        .push_bind(i64::try_from(record.bytes).unwrap_or(i64::MAX))
+                        .push_bind(
+                            record
+                                .wire_bytes
+                                .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+                        )
+                        .push_bind(
+                            record
+                                .skb_count
+                                .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+                        )
+                        .push_bind(
+                            record
+                                .gso_skb_count
+                                .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+                        )
                         .push_bind(record.truncated)
                         .push_bind(i32::try_from(record.dropped).unwrap_or(i32::MAX))
                         .push_bind(record.partial.unwrap_or(false))
                         .push_bind(record.partial_reason.as_deref())
                         .push_bind(&record.coverage)
                         .push_bind(&record.source)
-                        .push_bind(&record.capture);
+                        .push_bind(&record.capture)
+                        .push_bind(traffic_role)
+                        .push_bind(instigated_by)
+                        .push_bind(initiated_direction)
+                        .push_bind(tcp_flags);
                 });
 
                 builder.push(
@@ -1226,6 +1644,10 @@ mod pg {
                      coverage = excluded.coverage, \
                      source = excluded.source, \
                      capture = excluded.capture, \
+                     traffic_role = excluded.traffic_role, \
+                     instigated_by = excluded.instigated_by, \
+                     initiated_direction = excluded.initiated_direction, \
+                     tcp_flags = excluded.tcp_flags, \
                      ingested_at = now()",
                 );
 
@@ -1235,6 +1657,185 @@ mod pg {
                     .await
                     .map_err(|err| FlowError::Backend(format!("upsert {table}: {err}")))?;
             }
+
+            let accepted = i64::try_from(records.len()).unwrap_or(i64::MAX);
+            if accepted > 0 {
+                sqlx::query(
+                    "insert into flow_ingest_state (tenant_id, total, last_at) \
+                     values ($1, $2, now()) \
+                     on conflict (tenant_id) do update set \
+                       total = flow_ingest_state.total + excluded.total, \
+                       last_at = greatest(flow_ingest_state.last_at, excluded.last_at)",
+                )
+                .bind(tenant_id)
+                .bind(accepted)
+                .execute(&self.pool)
+                .await
+                .map_err(|err| FlowError::Backend(format!("update flow ingest state: {err}")))?;
+            }
+
+            Ok(FlowWriteOutcome {
+                accepted: records.len(),
+                partitions,
+            })
+        }
+
+        /// 内网关注会话查询（独立表，按时间窗重叠）。
+        async fn query_internal(
+            &self,
+            tenant_id: &str,
+            filter: &InternalFlowQuery,
+            limit: usize,
+            cursor: Option<&str>,
+        ) -> Result<Vec<InternalFlowRow>, FlowError> {
+            let offset: i64 = cursor
+                .and_then(|raw| raw.parse().ok())
+                .unwrap_or(0_i64)
+                .max(0);
+            let rows = sqlx::query_as::<_, InternalFlowRowDb>(internal_flow_query_sql())
+                .bind(tenant_id)
+                .bind(filter.since)
+                .bind(filter.until)
+                .bind(filter.host_id.as_deref())
+                .bind(filter.rule_id.as_deref())
+                .bind(filter.direction.as_deref())
+                .bind(filter.protocol.as_deref())
+                .bind(filter.peer.as_deref())
+                .bind(filter.exclude.clone())
+                .bind(filter.port.as_deref())
+                .bind(filter.peer_port.as_deref())
+                .bind(filter.traffic_role.as_deref())
+                .bind(filter.instigated_by.as_deref())
+                .bind(filter.initiated_direction.as_deref())
+                .bind(limit as i64)
+                .bind(offset)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|err| {
+                    FlowError::Backend(format!("query internal flow sessions: {err}"))
+                })?;
+            Ok(rows.into_iter().map(InternalFlowRow::from).collect())
+        }
+
+        async fn insert_internal_batch(
+            &self,
+            tenant_id: &str,
+            records: &[InternalFlowRecordIn],
+        ) -> Result<FlowWriteOutcome, FlowError> {
+            reject_unknown_internal_schemas(records)?;
+            if records.is_empty() {
+                return Ok(FlowWriteOutcome::default());
+            }
+            let mut partitions = 0;
+            let mut days: Vec<NaiveDate> = records
+                .iter()
+                .map(|record| Self::partition_day(record.first_seen))
+                .collect();
+            days.sort_unstable();
+            days.dedup();
+            for day in days {
+                if self.ensure_partition(INTERNAL_FLOW_TABLE, day).await? {
+                    partitions += 1;
+                }
+            }
+
+            let mut builder: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
+                "insert into {INTERNAL_FLOW_TABLE} (\
+                 tenant_id, collector_instance_id, ifname, ifindex, if_mac, \
+                 host_id, host_name, kernel, local_addrs, source, coverage, capture, \
+                 rule_id, direction, protocol, srcaddr, srcport, dstaddr, dstport, \
+                 icmp_type, icmp_code, traffic_role, instigated_by, initiated_direction, tcp_flags, \
+                 first_seen, last_seen, packets, bytes, wire_bytes, wire_bytes_source, \
+                 skb_count, gso_skb_count, truncated, dropped, partial, partial_reason) "
+            ));
+            builder.push_values(records.iter(), |mut row, record| {
+                let first_seen = DateTime::<Utc>::from_timestamp(record.first_seen, 0)
+                    .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"));
+                let last_seen = DateTime::<Utc>::from_timestamp(record.last_seen, 0)
+                    .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"));
+                row.push_bind(tenant_id)
+                    .push_bind(&record.collector_instance_id)
+                    .push_bind(&record.ifname)
+                    .push_bind(record.ifindex)
+                    .push_bind(record.if_mac.as_deref())
+                    .push_bind(&record.host_id)
+                    .push_bind(record.host_name.as_deref())
+                    .push_bind(record.kernel.as_deref())
+                    .push_bind(Json(&record.local_addrs))
+                    .push_bind(&record.source)
+                    .push_bind(&record.coverage)
+                    .push_bind(&record.capture)
+                    .push_bind(&record.rule_id)
+                    .push_bind(&record.direction)
+                    .push_bind(&record.protocol)
+                    .push_bind(&record.srcaddr)
+                    .push_bind(&record.srcport)
+                    .push_bind(&record.dstaddr)
+                    .push_bind(&record.dstport)
+                    .push_bind(record.icmp_type.as_deref().unwrap_or(""))
+                    .push_bind(record.icmp_code.as_deref().unwrap_or(""))
+                    .push_bind(&record.traffic_role)
+                    .push_bind(&record.instigated_by)
+                    .push_bind(&record.initiated_direction)
+                    .push_bind(record.tcp_flags.as_deref())
+                    .push_bind(first_seen)
+                    .push_bind(last_seen)
+                    .push_bind(i64::try_from(record.packets).unwrap_or(i64::MAX))
+                    .push_bind(i64::try_from(record.bytes).unwrap_or(i64::MAX))
+                    .push_bind(
+                        record
+                            .wire_bytes
+                            .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+                    )
+                    .push_bind(&record.wire_bytes_source)
+                    .push_bind(
+                        record
+                            .skb_count
+                            .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+                    )
+                    .push_bind(
+                        record
+                            .gso_skb_count
+                            .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+                    )
+                    .push_bind(record.truncated)
+                    .push_bind(i32::try_from(record.dropped).unwrap_or(i32::MAX))
+                    .push_bind(record.partial.unwrap_or(false))
+                    .push_bind(record.partial_reason.as_deref());
+            });
+            builder.push(
+                " on conflict (tenant_id, collector_instance_id, ifname, rule_id, direction, \
+                 protocol, srcaddr, srcport, dstaddr, dstport, icmp_type, icmp_code, first_seen) \
+                 do update set \
+                 ifindex = excluded.ifindex, \
+                 if_mac = excluded.if_mac, \
+                 host_id = excluded.host_id, \
+                 host_name = excluded.host_name, \
+                 kernel = excluded.kernel, \
+                 local_addrs = excluded.local_addrs, \
+                 source = excluded.source, \
+                 coverage = excluded.coverage, \
+                 capture = excluded.capture, \
+                 traffic_role = excluded.traffic_role, \
+                 instigated_by = excluded.instigated_by, \
+                 initiated_direction = excluded.initiated_direction, \
+                 tcp_flags = excluded.tcp_flags, \
+                 last_seen = excluded.last_seen, \
+                 packets = excluded.packets, \
+                 bytes = excluded.bytes, \
+                 wire_bytes = excluded.wire_bytes, \
+                 wire_bytes_source = excluded.wire_bytes_source, \
+                 skb_count = excluded.skb_count, \
+                 gso_skb_count = excluded.gso_skb_count, \
+                 truncated = excluded.truncated, \
+                 dropped = excluded.dropped, \
+                 partial = excluded.partial, \
+                 partial_reason = excluded.partial_reason, \
+                 ingested_at = now()",
+            );
+            builder.build().execute(&self.pool).await.map_err(|err| {
+                FlowError::Backend(format!("upsert {INTERNAL_FLOW_TABLE}: {err}"))
+            })?;
 
             let accepted = i64::try_from(records.len()).unwrap_or(i64::MAX);
             if accepted > 0 {
@@ -1315,6 +1916,10 @@ mod tests {
             dropped: 0,
             partial: None,
             partial_reason: None,
+            traffic_role: None,
+            instigated_by: None,
+            initiated_direction: None,
+            tcp_flags: None,
         }
     }
 
@@ -1397,5 +2002,103 @@ mod tests {
             store.insert_batch("c-001", &batch).await.unwrap().accepted,
             2
         );
+    }
+
+    fn internal_record(first_seen: i64) -> InternalFlowRecordIn {
+        InternalFlowRecordIn {
+            record_schema: RECORD_SCHEMA_INTERNAL_V1.to_string(),
+            source: "host_ebpf".to_string(),
+            coverage: "host_partial".to_string(),
+            capture: "tc_egress".to_string(),
+            collector_instance_id: "agent-host-1".to_string(),
+            host_id: "host-1".to_string(),
+            host_name: None,
+            kernel: None,
+            ifname: "eth0".to_string(),
+            ifindex: 2,
+            if_mac: None,
+            local_addrs: Vec::new(),
+            rule_id: "internal-watch".to_string(),
+            traffic_role: "endpoint".to_string(),
+            instigated_by: "local".to_string(),
+            initiated_direction: "out".to_string(),
+            tcp_flags: Some("syn".to_string()),
+            direction: "out".to_string(),
+            protocol: "6".to_string(),
+            srcaddr: "10.0.0.1".to_string(),
+            dstaddr: "10.0.0.2".to_string(),
+            srcport: "50000".to_string(),
+            dstport: "22".to_string(),
+            icmp_type: None,
+            icmp_code: None,
+            first_seen,
+            last_seen: first_seen + 60,
+            packets: 1,
+            bytes: 60,
+            wire_bytes: None,
+            wire_bytes_source: "unavailable".to_string(),
+            skb_count: None,
+            gso_skb_count: None,
+            truncated: false,
+            dropped: 0,
+            partial: None,
+            partial_reason: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_batches_are_idempotent_and_reject_unknown_schemas() {
+        let store = MemoryFlowStore::new();
+        let batch = [internal_record(1_789_470_120)];
+        assert_eq!(
+            store
+                .insert_internal_batch("c-001", &batch)
+                .await
+                .unwrap()
+                .accepted,
+            1
+        );
+        let mut updated = batch[0].clone();
+        updated.bytes = 9_999;
+        // 同键覆盖：不新增行，且查出来的字段是最新的。
+        assert_eq!(
+            store
+                .insert_internal_batch("c-001", &[updated])
+                .await
+                .unwrap()
+                .accepted,
+            0
+        );
+        let filter = InternalFlowQuery {
+            host_id: None,
+            rule_id: None,
+            peer: None,
+            direction: None,
+            protocol: None,
+            port: None,
+            peer_port: None,
+            exclude: Vec::new(),
+            traffic_role: None,
+            instigated_by: None,
+            initiated_direction: None,
+            since: DateTime::<Utc>::from_timestamp(1_789_470_000, 0).unwrap(),
+            until: DateTime::<Utc>::from_timestamp(1_789_471_000, 0).unwrap(),
+        };
+        let rows = store
+            .query_internal("c-001", &filter, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].bytes, 9_999);
+
+        // 空批是 no-op。
+        assert_eq!(
+            store.insert_internal_batch("c-001", &[]).await.unwrap(),
+            FlowWriteOutcome::default()
+        );
+
+        let mut bad = internal_record(1_789_470_180);
+        bad.record_schema = "wist.internal_flow/v9".to_string();
+        assert!(store.insert_internal_batch("c-001", &[bad]).await.is_err());
     }
 }

@@ -15,7 +15,10 @@ use tower::ServiceExt;
 
 use wist_evidence::api::{self, SinkState};
 use wist_evidence::domain::kind::Sensitivity;
-use wist_evidence::domain::{Kind, MAX_RECORDS_PER_WRITE, RECORD_SCHEMA_V1};
+use wist_evidence::domain::{
+    Kind, MAX_RECORDS_PER_WRITE, RECORD_SCHEMA_INTERNAL_V1, RECORD_SCHEMA_NIC_V2, RECORD_SCHEMA_V1,
+    RECORD_SCHEMA_V2,
+};
 use wist_evidence::infra::{Backend, Backends, MemoryFlowStore, MemoryIndex, MemoryObjectStore};
 
 const CUST: &str = "c-001";
@@ -151,9 +154,9 @@ async fn a_bad_record_rejects_the_whole_batch() {
 #[tokio::test]
 async fn an_unknown_record_schema_is_rejected() {
     let app = sink(Arc::new(MemoryFlowStore::new()));
-    let mut v2 = record(1_789_470_120, "443");
-    v2["record_schema"] = json!("wist.host_flow/v2");
-    let (status, body) = post_flows(&app, CUST, vec![v2]).await;
+    let mut v9 = record(1_789_470_120, "443");
+    v9["record_schema"] = json!("wist.host_flow/v9");
+    let (status, body) = post_flows(&app, CUST, vec![v9]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(
         body["failures"][0]
@@ -162,6 +165,217 @@ async fn an_unknown_record_schema_is_rejected() {
             .contains("unsupported_record_schema"),
         "{body}"
     );
+}
+
+/// v2（`wist.host_flow/v2` / `wist.nic_flow/v2`）双读：带来源字段即可接受。
+fn v2_record(start: i64, dst_port: &str) -> Value {
+    let mut item = record(start, dst_port);
+    item["record_schema"] = json!(RECORD_SCHEMA_V2);
+    item["traffic_role"] = json!("endpoint");
+    item["instigated_by"] = json!("local");
+    item["initiated_direction"] = json!("out");
+    item["tcp_flags"] = json!("syn");
+    item
+}
+
+#[tokio::test]
+async fn v2_records_are_accepted_on_both_planes() {
+    let app = sink(Arc::new(MemoryFlowStore::new()));
+    let host = v2_record(1_789_470_120, "443");
+    let mut nic = v2_record(1_789_470_120, "443");
+    nic["record_schema"] = json!(RECORD_SCHEMA_NIC_V2);
+    nic["traffic_role"] = json!("forwarded");
+    nic["instigated_by"] = json!("unknown");
+    nic["tcp_flags"] = Value::Null;
+
+    let (status, body) = post_flows(&app, CUST, vec![host, nic]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["accepted"], 2);
+}
+
+#[tokio::test]
+async fn v2_records_still_enforce_origin_invariants() {
+    let app = sink(Arc::new(MemoryFlowStore::new()));
+
+    // 缺来源字段：v2 恒出现三字段。
+    let mut missing = v2_record(1_789_470_120, "443");
+    missing.as_object_mut().unwrap().remove("instigated_by");
+    let (status, body) = post_flows(&app, CUST, vec![missing]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["failures"][0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("missing_origin_fields"),
+        "{body}"
+    );
+
+    // forwarded 不得声称 local。
+    let mut forwarded = v2_record(1_789_470_120, "443");
+    forwarded["traffic_role"] = json!("forwarded");
+    let (status, body) = post_flows(&app, CUST, vec![forwarded]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["failures"][0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("instigated_by_requires_endpoint_role"),
+        "{body}"
+    );
+
+    // v1 不得携带来源字段（加字段必须升版本）。
+    let mut leaked = record(1_789_470_120, "443");
+    leaked["traffic_role"] = json!("endpoint");
+    let (status, body) = post_flows(&app, CUST, vec![leaked]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["failures"][0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("origin_fields_require_v2"),
+        "{body}"
+    );
+}
+
+/// 一条 `wist.internal_flow/v1` 会话记录（issue #68）。
+fn internal_record(first_seen: i64) -> Value {
+    json!({
+        "record_schema": RECORD_SCHEMA_INTERNAL_V1,
+        "source": "host_ebpf",
+        "coverage": "host_partial",
+        "capture": "tc_egress",
+        "collector_instance_id": "agent-host-1",
+        "host_id": "host-1",
+        "ifname": "eth0",
+        "ifindex": 2,
+        "local_addrs": ["10.118.0.14"],
+        "rule_id": "internal-watch",
+        "traffic_role": "endpoint",
+        "instigated_by": "local",
+        "initiated_direction": "out",
+        "tcp_flags": "syn",
+        "direction": "out",
+        "protocol": "6",
+        "srcaddr": "10.118.0.14",
+        "dstaddr": "10.118.0.20",
+        "srcport": "50123",
+        "dstport": "22",
+        "first_seen": first_seen,
+        "last_seen": first_seen + 120,
+        "packets": 13,
+        "bytes": 1460,
+        "wire_bytes_source": "unavailable",
+        "truncated": false,
+        "dropped": 0
+    })
+}
+
+#[tokio::test]
+async fn internal_flow_records_are_accepted_idempotently_and_mixed_batches_work() {
+    let app = sink(Arc::new(MemoryFlowStore::new()));
+    let batch = vec![internal_record(1_789_470_120)];
+
+    let (status, body) = post_flows(&app, CUST, batch.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["accepted"], 1);
+
+    // 同一会话重发是覆盖，不是新增。
+    let (status, body) = post_flows(&app, CUST, batch.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["accepted"], 0);
+
+    // 窗口记录与会话记录可在同一批：分表写入、互不影响。
+    let mixed = vec![record(1_789_470_120, "443"), internal_record(1_789_470_180)];
+    let (status, body) = post_flows(&app, CUST, mixed).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["accepted"], 2);
+}
+
+#[tokio::test]
+async fn internal_flow_records_enforce_origin_and_session_invariants() {
+    let app = sink(Arc::new(MemoryFlowStore::new()));
+
+    let mut forwarded = internal_record(1_789_470_120);
+    forwarded["traffic_role"] = json!("forwarded");
+    let (status, body) = post_flows(&app, CUST, vec![forwarded]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["failures"][0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("instigated_by_requires_endpoint_role"),
+        "{body}"
+    );
+
+    let mut reversed = internal_record(1_789_470_120);
+    reversed["last_seen"] = json!(1_789_470_000);
+    let (status, body) = post_flows(&app, CUST, vec![reversed]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["failures"][0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("session_time_reversed"),
+        "{body}"
+    );
+
+    // 未知的内部流版本也要得到稳定错误码，而不是结构字段缺失。
+    let mut v9 = internal_record(1_789_470_120);
+    v9["record_schema"] = json!("wist.internal_flow/v9");
+    let (status, body) = post_flows(&app, CUST, vec![v9]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["failures"][0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unsupported_record_schema"),
+        "{body}"
+    );
+}
+
+/// 正文直接给对象（手工补投）也接受：内部流记录走同一分流。
+async fn post_flows_objects(
+    app: &Router,
+    cust_id: &str,
+    records: Vec<Value>,
+) -> (StatusCode, Value) {
+    let items: Vec<Value> = records
+        .into_iter()
+        .map(|record| json!({ "cust_id": cust_id, "body": record }))
+        .collect();
+    let body = serde_json::to_string(&items).expect("body");
+    let request = Request::builder()
+        .method("POST")
+        .uri("/internal/flows")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .expect("request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn internal_flow_records_are_accepted_as_json_objects_too() {
+    let app = sink(Arc::new(MemoryFlowStore::new()));
+    let record = internal_record(1_789_470_120);
+    let (status, body) = post_flows_objects(&app, CUST, vec![record.clone()]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["accepted"], 1);
+
+    // 同一对象重发仍然是覆盖。
+    let (status, body) = post_flows_objects(&app, CUST, vec![record]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["accepted"], 0);
 }
 
 #[tokio::test]

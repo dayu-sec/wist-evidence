@@ -17,7 +17,9 @@ use wist_evidence::api::{self, ReadState};
 use wist_evidence::domain::Kind;
 use wist_evidence::domain::flow::{
     FlowAggregateQuery, FlowPlane, FlowQuery, FlowRecordIn, RECORD_SCHEMA_NIC_V1, RECORD_SCHEMA_V1,
+    RECORD_SCHEMA_V2,
 };
+use wist_evidence::domain::internal_flow::{InternalFlowRecordIn, RECORD_SCHEMA_INTERNAL_V1};
 use wist_evidence::infra::{
     Backend, Backends, FlowStore, MemoryFlowStore, MemoryIndex, MemoryObjectStore,
 };
@@ -66,6 +68,10 @@ fn record(
         dropped: 0,
         partial: None,
         partial_reason: None,
+        traffic_role: None,
+        instigated_by: None,
+        initiated_direction: None,
+        tcp_flags: None,
     }
 }
 
@@ -620,6 +626,9 @@ async fn memory_order_matches_the_documented_order() {
         bytes_gt: None,
         port: None,
         peer_port: None,
+        traffic_role: None,
+        instigated_by: None,
+        initiated_direction: None,
         plane: None,
     };
     let page = store.query(CUST, &filter, 10, None).await.expect("query");
@@ -648,6 +657,9 @@ async fn exclude_hides_rows_on_either_side() {
         bytes_gt: None,
         port: None,
         peer_port: None,
+        traffic_role: None,
+        instigated_by: None,
+        initiated_direction: None,
         plane: None,
     };
     let page = store.query(CUST, &excluded, 10, None).await.expect("query");
@@ -686,6 +698,9 @@ async fn bytes_gt_drops_small_windows() {
         bytes_gt: Some(256),
         port: None,
         peer_port: None,
+        traffic_role: None,
+        instigated_by: None,
+        initiated_direction: None,
         plane: None,
     };
     let page = store.query(CUST, &filter, 10, None).await.expect("query");
@@ -1124,6 +1139,9 @@ async fn aggregate_is_scoped_to_the_calling_tenant() {
         protocol: None,
         port: None,
         peer_port: None,
+        traffic_role: None,
+        instigated_by: None,
+        initiated_direction: None,
         since: chrono::DateTime::from_timestamp(1_789_470_000, 0).expect("since"),
         until: chrono::DateTime::from_timestamp(1_789_471_000, 0).expect("until"),
         exclude: Vec::new(),
@@ -1330,4 +1348,569 @@ async fn aggregate_top_n_is_capped_at_the_max_limit() {
         "limit 被夹到 500：{body}"
     );
     assert_eq!(body["truncated"], true);
+}
+
+// ── 内网关注会话（wist.internal_flow/v1） ────────────────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+fn internal_record(
+    first_seen: i64,
+    host: &str,
+    rule_id: &str,
+    direction: &str,
+    src: &str,
+    srcport: &str,
+    dst: &str,
+    dstport: &str,
+    traffic_role: &str,
+    instigated_by: &str,
+    initiated_direction: &str,
+) -> InternalFlowRecordIn {
+    InternalFlowRecordIn {
+        record_schema: RECORD_SCHEMA_INTERNAL_V1.to_string(),
+        source: "host_ebpf".to_string(),
+        coverage: "host_partial".to_string(),
+        capture: "tc_egress".to_string(),
+        collector_instance_id: format!("agent-{host}"),
+        host_id: host.to_string(),
+        host_name: Some(format!("{host}.corp")),
+        kernel: None,
+        ifname: "eth0".to_string(),
+        ifindex: 2,
+        if_mac: None,
+        local_addrs: vec!["10.118.0.14".to_string()],
+        rule_id: rule_id.to_string(),
+        traffic_role: traffic_role.to_string(),
+        instigated_by: instigated_by.to_string(),
+        initiated_direction: initiated_direction.to_string(),
+        tcp_flags: Some("syn".to_string()),
+        direction: direction.to_string(),
+        protocol: "6".to_string(),
+        srcaddr: src.to_string(),
+        dstaddr: dst.to_string(),
+        srcport: srcport.to_string(),
+        dstport: dstport.to_string(),
+        icmp_type: None,
+        icmp_code: None,
+        first_seen,
+        last_seen: first_seen + 60,
+        packets: 13,
+        bytes: 1460,
+        wire_bytes: None,
+        wire_bytes_source: "unavailable".to_string(),
+        skb_count: None,
+        gso_skb_count: None,
+        truncated: false,
+        dropped: 0,
+        partial: None,
+        partial_reason: None,
+    }
+}
+
+#[tokio::test]
+async fn internal_flow_sessions_are_listed_with_filters_and_tenant_gate() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    let app = read_router(flows.clone());
+    let rows = vec![
+        internal_record(
+            1_789_470_120,
+            "host-1",
+            "internal-watch",
+            "out",
+            "10.0.0.1",
+            "50000",
+            "10.0.0.20",
+            "22",
+            "endpoint",
+            "local",
+            "out",
+        ),
+        internal_record(
+            1_789_470_120,
+            "host-1",
+            "internal-watch",
+            "in",
+            "10.0.0.20",
+            "22",
+            "10.0.0.1",
+            "50000",
+            "endpoint",
+            "local",
+            "out",
+        ),
+        internal_record(
+            1_789_470_240,
+            "host-2",
+            "admin-watch",
+            "out",
+            "10.0.0.2",
+            "50001",
+            "10.0.0.30",
+            "445",
+            "forwarded",
+            "unknown",
+            "in",
+        ),
+        // 时间窗外。
+        internal_record(
+            1_700_000_000,
+            "host-1",
+            "internal-watch",
+            "out",
+            "10.0.0.1",
+            "50000",
+            "10.0.0.99",
+            "22",
+            "endpoint",
+            "local",
+            "out",
+        ),
+    ];
+    flows
+        .insert_internal_batch(CUST, &rows)
+        .await
+        .expect("seed");
+
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/internal?{WINDOW}"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let list = body["rows"].as_array().expect("rows");
+    assert_eq!(list.len(), 3, "{body}");
+    let by_rule = |rule: &str, host: &str| {
+        list.iter()
+            .find(|row| row["rule_id"] == rule && row["host_id"] == host)
+            .unwrap_or_else(|| panic!("{rule}/{host}: {body}"))
+    };
+    let first = by_rule("internal-watch", "host-1");
+    assert_eq!(first["traffic_role"], "endpoint");
+    assert_eq!(first["instigated_by"], "local");
+    assert_eq!(first["initiated_direction"], "out");
+    assert_eq!(first["tcp_flags"], "syn");
+    assert_eq!(first["first_seen"], "2026-09-15T11:02:00Z");
+    assert_eq!(first["last_seen"], "2026-09-15T11:03:00Z");
+    assert_eq!(
+        by_rule("admin-watch", "host-2")["traffic_role"],
+        "forwarded"
+    );
+
+    let cases = [
+        ("rule_id=admin-watch", 1),
+        ("host_id=host-1", 2),
+        ("peer=10.0.0.30", 1),
+        ("direction=in", 1),
+        ("port=445", 1),
+        ("peer_port=22", 2),
+        ("traffic_role=forwarded", 1),
+        ("instigated_by=unknown", 1),
+        ("initiated_direction=in", 1),
+        ("initiated_direction=out", 2),
+        ("protocol=17", 0),
+        ("exclude=10.0.0.30", 2),
+    ];
+    for (filter, expected) in cases {
+        let (status, body) = get(
+            &app,
+            &format!("/internal/flows/internal?{WINDOW}&{filter}"),
+            Some(CUST),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{filter}: {body}");
+        assert_eq!(
+            body["rows"].as_array().unwrap().len(),
+            expected,
+            "{filter}: {body}"
+        );
+    }
+
+    // 时间窗按重叠判断：since 落在会话中段仍应命中（last_seen >= since）。
+    let since = chrono::DateTime::from_timestamp(1_789_470_150, 0)
+        .expect("since")
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/internal?since={since}&until=2026-09-15T11:03:30Z"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 2, "{body}");
+
+    // 分页。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/internal?{WINDOW}&limit=1"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 1, "{body}");
+    let cursor = body["next_cursor"].as_str().expect("cursor");
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/internal?{WINDOW}&limit=2&cursor={cursor}"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 2, "{body}");
+    assert!(body["next_cursor"].is_null(), "{body}");
+
+    // 租户闸：越界 404，未登记客户空结果。
+    let (status, _) = get(
+        &app,
+        &format!("/internal/flows/internal?{WINDOW}&tenant={CUST}"),
+        Some("c-002"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/internal?{WINDOW}"),
+        Some("c-003"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["rows"].as_array().unwrap().is_empty());
+
+    // 非法来源词表 → 400。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/internal?{WINDOW}&traffic_role=nat"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "flow_query_invalid");
+}
+
+/// 同会话重发是覆盖（可见字段跟着变）；时间窗边界是重叠语义：
+/// `last_seen == since` 命中、`first_seen == until` 不命中。
+#[tokio::test]
+async fn internal_flow_resend_overwrites_and_time_overlap_boundaries_hold() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    let app = read_router(flows.clone());
+    let row = internal_record(
+        1_789_470_120,
+        "host-1",
+        "internal-watch",
+        "out",
+        "10.0.0.1",
+        "50000",
+        "10.0.0.20",
+        "22",
+        "endpoint",
+        "local",
+        "out",
+    );
+    let mut seeded = row.clone();
+    seeded.bytes = 100;
+    assert_eq!(
+        flows
+            .insert_internal_batch(CUST, &[seeded])
+            .await
+            .unwrap()
+            .accepted,
+        1
+    );
+
+    // 同键（first_seen 不变）重发：覆盖 bytes / last_seen，行数不增。
+    let mut updated = row.clone();
+    updated.bytes = 9_999;
+    updated.last_seen = row.first_seen + 180;
+    assert_eq!(
+        flows
+            .insert_internal_batch(CUST, &[updated])
+            .await
+            .unwrap()
+            .accepted,
+        0
+    );
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/internal?{WINDOW}"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{body}");
+    assert_eq!(rows[0]["bytes"], 9_999, "{body}");
+    assert_eq!(rows[0]["last_seen"], "2026-09-15T11:05:00Z", "{body}");
+
+    let at_last_seen = chrono::DateTime::from_timestamp(row.first_seen + 180, 0)
+        .expect("last")
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/internal?since={at_last_seen}&until=2026-09-15T11:10:00Z"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["rows"].as_array().unwrap().len(),
+        1,
+        "last_seen == since 命中：{body}"
+    );
+
+    let at_first_seen = chrono::DateTime::from_timestamp(row.first_seen, 0)
+        .expect("first")
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/internal?since=2026-09-15T11:00:00Z&until={at_first_seen}"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["rows"].as_array().unwrap().is_empty(),
+        "first_seen == until 不命中：{body}"
+    );
+}
+
+// ── v2 连接来源（双读 + 筛选 + 边级 initiator） ────────────────────────────────
+
+fn v2(
+    mut row: FlowRecordIn,
+    role: &str,
+    instigated: &str,
+    initiated: &str,
+    flags: Option<&str>,
+) -> FlowRecordIn {
+    row.record_schema = RECORD_SCHEMA_V2.to_string();
+    row.traffic_role = Some(role.to_string());
+    row.instigated_by = Some(instigated.to_string());
+    row.initiated_direction = Some(initiated.to_string());
+    row.tcp_flags = flags.map(str::to_string);
+    row
+}
+
+/// v1 历史行缺来源字段 → 读侧一律 `unknown`；v2 行带字段；三个筛选参数生效。
+#[tokio::test]
+async fn origin_fields_are_read_back_and_filterable() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    let app = read_router(flows.clone());
+
+    let v1 = record(
+        1_789_470_120,
+        "host-1",
+        "out",
+        "10.0.0.1",
+        "1.1.1.1",
+        "50000",
+    );
+    let local = v2(
+        record(
+            1_789_470_120,
+            "host-1",
+            "out",
+            "10.0.0.1",
+            "1.1.1.2",
+            "50000",
+        ),
+        "endpoint",
+        "local",
+        "out",
+        Some("syn"),
+    );
+    let remote = v2(
+        record(1_789_470_120, "host-2", "in", "2.2.2.2", "10.0.0.2", "443"),
+        "endpoint",
+        "remote",
+        "in",
+        Some("syn+ack"),
+    );
+    let forwarded = v2(
+        record(
+            1_789_470_120,
+            "host-3",
+            "out",
+            "10.0.0.3",
+            "3.3.3.3",
+            "50000",
+        ),
+        "forwarded",
+        "unknown",
+        "out",
+        None,
+    );
+    flows
+        .insert_batch(CUST, &[v1, local, remote.clone(), forwarded])
+        .await
+        .expect("seed");
+
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows?{WINDOW}&plane=all&limit=10"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 4, "{body}");
+    let by_host = |host: &str, dst: &str| {
+        rows.iter()
+            .find(|row| row["host_id"] == host && row["dstaddr"] == dst)
+            .unwrap_or_else(|| panic!("{host} {dst}: {body}"))
+    };
+    let v1_row = by_host("host-1", "1.1.1.1");
+    assert_eq!(v1_row["traffic_role"], "unknown");
+    assert_eq!(v1_row["instigated_by"], "unknown");
+    assert_eq!(v1_row["initiated_direction"], "unknown");
+    assert!(v1_row["tcp_flags"].is_null());
+    let local_row = by_host("host-1", "1.1.1.2");
+    assert_eq!(local_row["traffic_role"], "endpoint");
+    assert_eq!(local_row["instigated_by"], "local");
+    assert_eq!(local_row["initiated_direction"], "out");
+    assert_eq!(local_row["tcp_flags"], "syn");
+    assert_eq!(by_host("host-3", "3.3.3.3")["traffic_role"], "forwarded");
+
+    // 筛选：forwarded 只命中 host-3。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows?{WINDOW}&plane=all&traffic_role=forwarded"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["rows"][0]["host_id"], "host-3");
+
+    // instigated_by=local：只命中 v2 的 local（v1 是 unknown，不得被当成 local）。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows?{WINDOW}&plane=all&instigated_by=local"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["rows"][0]["dstaddr"], "1.1.1.2");
+
+    // instigated_by=unknown：v1 历史行 + forwarded 都归 unknown。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows?{WINDOW}&plane=all&instigated_by=unknown"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 2, "{body}");
+
+    // initiated_direction=in：只有 host-2 的入站握手。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows?{WINDOW}&plane=all&initiated_direction=in"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["rows"][0]["host_id"], "host-2");
+
+    // 闭集外的值 → 400。
+    for bad in [
+        "traffic_role=endpoint,forwarded",
+        "instigated_by=none",
+        "initiated_direction=both",
+    ] {
+        let (status, body) = get(
+            &app,
+            &format!("/internal/flows?{WINDOW}&plane=all&{bad}"),
+            Some(CUST),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        assert_eq!(body["error"]["code"], "flow_query_invalid", "{bad}: {body}");
+    }
+}
+
+/// 聚合边的 `initiator` 取记录 `instigated_by` 的并集：只出现同一侧才给出该侧，
+/// 两侧都出现（冲突）或全是 v1/unknown 时归 `unknown`。
+#[tokio::test]
+async fn aggregate_edge_initiator_uses_v2_origin_and_keeps_conflicts_unknown() {
+    let flows = Arc::new(MemoryFlowStore::new());
+    let app = read_router(flows.clone());
+
+    // 同一 (host, peer, protocol, peer_port) 的两条窗口：都是 local → 边为 local。
+    let local_a = v2(
+        record(
+            1_789_470_120,
+            "host-1",
+            "out",
+            "10.0.0.1",
+            "1.1.1.1",
+            "50000",
+        ),
+        "endpoint",
+        "local",
+        "out",
+        Some("syn"),
+    );
+    let mut local_b = local_a.clone();
+    local_b.start = 1_789_470_180;
+    local_b.end = 1_789_470_240;
+
+    // 同一五元组又出现 remote（五元组复用 / 不同连接）：两侧都有 → unknown。
+    let mut conflict = local_a.clone();
+    conflict.dstaddr = "2.2.2.2".to_string();
+    conflict.instigated_by = Some("remote".to_string());
+    conflict.initiated_direction = Some("in".to_string());
+    let mut conflict_b = local_a.clone();
+    conflict_b.dstaddr = "2.2.2.2".to_string();
+    conflict_b.start = 1_789_470_180;
+    conflict_b.end = 1_789_470_240;
+
+    // 只有 v1 历史行 → unknown。
+    let mut v1 = record(
+        1_789_470_120,
+        "host-1",
+        "out",
+        "10.0.0.1",
+        "3.3.3.3",
+        "50000",
+    );
+    v1.record_schema = RECORD_SCHEMA_V1.to_string();
+
+    flows
+        .insert_batch(CUST, &[local_a, local_b, conflict, conflict_b, v1])
+        .await
+        .expect("seed");
+
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&bucket_seconds=300"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let edges = body["edges"].as_array().expect("edges");
+    let edge = |peer: &str| {
+        edges
+            .iter()
+            .find(|edge| edge["peer_addr"] == peer)
+            .unwrap_or_else(|| panic!("{peer}: {body}"))
+    };
+    assert_eq!(edge("1.1.1.1")["initiator"], "local");
+    assert_eq!(edge("2.2.2.2")["initiator"], "unknown");
+    assert_eq!(edge("3.3.3.3")["initiator"], "unknown");
+
+    // 筛选同样作用于聚合：只看 endpoint 时，v1 历史行被排除。
+    let (status, body) = get(
+        &app,
+        &format!("/internal/flows/aggregate?{WINDOW}&traffic_role=endpoint"),
+        Some(CUST),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let edges = body["edges"].as_array().expect("edges");
+    assert!(
+        edges.iter().all(|edge| edge["peer_addr"] != "3.3.3.3"),
+        "v1 行不冒充 endpoint：{body}"
+    );
 }

@@ -1,5 +1,42 @@
 # CHANGELOG
 
+## 0.9.0 · 2026-12-17
+
+### 新增（内网关注流会话：`wist.internal_flow/v1`，issue #68）
+
+- 写入 `POST /internal/flows` 接受 `wist.internal_flow/v1` 会话记录（与 host/nic 记录
+  同批可混，按 schema 分流）；独立表 `internal_flow_session`（迁移 `0008`，按 `first_seen`
+  天分区，会话幂等键含 `first_seen`，重发覆盖）；校验闭集/来源自洽/`session_time_reversed`
+  /`partial_reason` 与契约同口径。
+- 新增读端点 `GET /internal/flows/internal`：按时间窗重叠（`last_seen >= since &&
+  first_seen < until`）返回会话行，支持 `host_id` / `rule_id` / `peer` / `direction` /
+  `protocol` / `port` / `peer_port` / `exclude` / `traffic_role` / `instigated_by` /
+  `initiated_direction` 筛选与 `cursor` 翻页；返回行含 `rule_id` 与 `first_seen` /
+  `last_seen` 与原源字段，与窗口平面分开不混算。
+- `flow_ingest_state` 累计计数包含内网会话记录。
+
+### 新增（流记录 v2 双读与连接来源筛选）
+
+- 写入接受 v2 记录版本：`wist.host_flow/v2`（`internet` 面）与 `wist.nic_flow/v2`（`full` 面），
+  v1 / v2 双读（老版本与新版 agentd 可同时写入）。v2 新增 `traffic_role` / `instigated_by` /
+  `initiated_direction`（恒出现）与可选 `tcp_flags`，闭集与自洽校验与契约一致
+  （`forwarded` / `unknown` 不得声称 `local` / `remote`）；v1 记录带来源字段会被拒绝
+  （`origin_fields_require_v2`，加字段必须升版本）。
+- 迁移 `0007_flow_origin_columns.sql`：`flow_window` 与 `flow_nic_window` 新增四列，
+  老数据默认 `unknown` / `null`，不改唯一键（来源字段不参与幂等键）。
+- 返回行新增 `traffic_role` / `instigated_by` / `initiated_direction` / `tcp_flags`；
+  v1 历史行三字段恒为 `unknown`、`tcp_flags` 为 `null`。
+- `GET /internal/flows` 与 `GET /internal/flows/aggregate` 新增 `traffic_role` /
+  `instigated_by` / `initiated_direction` 筛选（闭集，越界 400；v1 历史行归 `unknown`）。
+- 聚合边的 `initiator` 开始取记录 `instigated_by`：只出现同一侧才给出 `local` / `remote`，
+  两侧冲突或全是 `unknown`（含 v1 历史行）时为 `unknown`。
+
+### 升级顺序
+
+先升级证据服务（跑迁移 `0007`）再切 agentd 的 `[telemetry.flows] record_version = "v2"`；
+旧证据服务收到 v2 会整条 `unsupported_record_schema` 并整批 400。v1 / v2 可同时写入，
+历史 v1 行继续可查（来源三字段按 `unknown` 返回）。
+
 ## 0.8.0 · 2026-12-17
 
 ### 新增（流量拓扑聚合查询）

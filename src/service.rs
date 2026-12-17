@@ -19,6 +19,7 @@ use crate::domain::flow::{
     FlowAggregatePage, FlowAggregateQuery, FlowCoverage, FlowPage, FlowPeerRow, FlowPlane,
     FlowQuery, MAX_AGGREGATE_LIMIT,
 };
+use crate::domain::internal_flow::{InternalFlowPage, InternalFlowQuery};
 use crate::domain::kind::{Kind, RetentionClass, Sensitivity, Verdict};
 use crate::infra::{Backends, FlowStoreStats, IndexError, ListFilter, ObjectMeta, StoreError};
 
@@ -634,6 +635,47 @@ impl EvidenceService {
         rows.truncate(limit);
         let offset: usize = cursor.and_then(|raw| raw.parse().ok()).unwrap_or(0);
         Ok(FlowPage {
+            rows,
+            next_cursor: has_more.then(|| (offset + limit).to_string()),
+        })
+    }
+
+    /// 内网关注会话的时间倒序查询（`GET /internal/flows/internal`）。
+    ///
+    /// 租户闸与窗口列表完全一致：不在调用方集合里 → 404；未登记客户 → 空页。
+    pub async fn list_internal_flows(
+        &self,
+        principal: &ReadPrincipal,
+        tenant_id: &str,
+        filter: &InternalFlowQuery,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<InternalFlowPage, ReadError> {
+        if !principal.can_read_flows() {
+            return Err(ReadError::NotFound);
+        }
+        if !principal
+            .tenant_ids
+            .iter()
+            .any(|tenant| tenant == tenant_id)
+        {
+            return Err(ReadError::NotFound);
+        }
+        let limit = limit.clamp(1, crate::domain::MAX_QUERY_LIMIT);
+        let Some(store) = self.backends.flows_for(tenant_id) else {
+            return Ok(InternalFlowPage {
+                rows: Vec::new(),
+                next_cursor: None,
+            });
+        };
+        let mut rows = store
+            .query_internal(tenant_id, filter, limit + 1, cursor)
+            .await
+            .map_err(|err| ReadError::Backend(err.to_string()))?;
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
+        let offset: usize = cursor.and_then(|raw| raw.parse().ok()).unwrap_or(0);
+        Ok(InternalFlowPage {
             rows,
             next_cursor: has_more.then(|| (offset + limit).to_string()),
         })

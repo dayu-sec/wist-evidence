@@ -20,9 +20,10 @@ use serde::Deserialize;
 
 use crate::domain::flow::{
     DEFAULT_AGGREGATE_LIMIT, DEFAULT_QUERY_LIMIT, FlowAggregateQuery, FlowPlane, FlowQuery,
-    MAX_BUCKET_COUNT, MAX_BUCKET_SECONDS, MAX_QUERY_RANGE_SECONDS, MIN_BUCKET_SECONDS,
-    canonical_port,
+    INITIATED_DIRECTIONS, INSTIGATED_BYS, MAX_BUCKET_COUNT, MAX_BUCKET_SECONDS,
+    MAX_QUERY_RANGE_SECONDS, MIN_BUCKET_SECONDS, TRAFFIC_ROLES, canonical_port,
 };
+use crate::domain::internal_flow::InternalFlowQuery;
 use crate::service::ReadError;
 
 use super::ReadState;
@@ -58,6 +59,13 @@ pub struct FlowQueryParams {
     /// 对端端口：出站看 dstport、入站看 srcport。
     #[serde(default)]
     pub peer_port: Option<String>,
+    // 来源筛选：`traffic_role` / `instigated_by` / `initiated_direction`。
+    #[serde(default)]
+    pub traffic_role: Option<String>,
+    #[serde(default)]
+    pub instigated_by: Option<String>,
+    #[serde(default)]
+    pub initiated_direction: Option<String>,
     /// 观测面：`internet`（默认，历史口径）/ `full` / `all`。
     ///
     /// 默认是 `internet` —— 这个端点一直只回「一端是公网」的记录，
@@ -139,6 +147,18 @@ pub async fn list_flows(
         Ok(value) => value,
         Err(message) => return bad_request("flow_query_invalid", message),
     };
+    let traffic_role = match parse_traffic_role(params.traffic_role) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let instigated_by = match parse_instigated_by(params.instigated_by) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let initiated_direction = match parse_initiated_direction(params.initiated_direction) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
     // 字节下限：非负整数，**严格大于**。`0` 等同不过滤（保留它，UI 不必特判）。
     // 先 trim 再校验：查询串里的前导 / 尾随空白不该变成 400（与 `exclude` 逐项 trim 同口径）。
     let bytes_gt = match params
@@ -173,6 +193,9 @@ pub async fn list_flows(
             Ok(plane) => plane,
             Err(message) => return bad_request("flow_query_invalid", message),
         },
+        traffic_role,
+        instigated_by,
+        initiated_direction,
     };
     match state
         .service
@@ -208,6 +231,13 @@ pub struct AggregateQueryParams {
     pub peer_port: Option<String>,
     #[serde(default)]
     pub exclude: Option<String>,
+    /// 来源筛选：`traffic_role` / `instigated_by` / `initiated_direction`。
+    #[serde(default)]
+    pub traffic_role: Option<String>,
+    #[serde(default)]
+    pub instigated_by: Option<String>,
+    #[serde(default)]
+    pub initiated_direction: Option<String>,
     /// 观测面：`internet`（默认）/ `full`。**不接受 `all`**（两面不得混算）。
     #[serde(default)]
     pub plane: Option<String>,
@@ -268,6 +298,18 @@ pub async fn aggregate_flows(
         Err(message) => return bad_request("flow_query_invalid", message),
     };
     let peer_port = match parse_port(params.peer_port) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let traffic_role = match parse_traffic_role(params.traffic_role) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let instigated_by = match parse_instigated_by(params.instigated_by) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let initiated_direction = match parse_initiated_direction(params.initiated_direction) {
         Ok(value) => value,
         Err(message) => return bad_request("flow_query_invalid", message),
     };
@@ -333,10 +375,139 @@ pub async fn aggregate_flows(
         min_bytes,
         limit: params.limit.unwrap_or(DEFAULT_AGGREGATE_LIMIT),
         bucket_seconds,
+        traffic_role,
+        instigated_by,
+        initiated_direction,
     };
     match state
         .service
         .flow_aggregate(&principal, &tenant, &query)
+        .await
+    {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => flow_read_error(error),
+    }
+}
+
+/// 内网关注会话的查询条件（`GET /internal/flows/internal`）。
+#[derive(Debug, Default, Deserialize)]
+pub struct InternalFlowQueryParams {
+    #[serde(default)]
+    pub tenant: Option<String>,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    /// 命中的规则 id。
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    #[serde(default)]
+    pub peer: Option<String>,
+    #[serde(default)]
+    pub direction: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub port: Option<String>,
+    #[serde(default)]
+    pub peer_port: Option<String>,
+    #[serde(default)]
+    pub exclude: Option<String>,
+    #[serde(default)]
+    pub traffic_role: Option<String>,
+    #[serde(default)]
+    pub instigated_by: Option<String>,
+    #[serde(default)]
+    pub initiated_direction: Option<String>,
+    #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub until: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// `GET /internal/flows/internal`：内网关注会话记录（按时间倒序，时间窗按重叠判断）。
+pub async fn list_internal_flows(
+    State(state): State<ReadState>,
+    headers: HeaderMap,
+    Query(params): Query<InternalFlowQueryParams>,
+) -> Response {
+    let principal = match principal_from_headers(&state, &headers) {
+        Some(principal) => principal,
+        None => return unauthorized(),
+    };
+    let Some(fallback_tenant) = principal.tenant_ids.first().cloned() else {
+        return unauthorized();
+    };
+    let tenant = params
+        .tenant
+        .filter(|value| !value.is_empty())
+        .unwrap_or(fallback_tenant);
+    let (since, until) = match time_range(params.since.as_deref(), params.until.as_deref()) {
+        Ok(range) => range,
+        Err(message) => return bad_request("flow_query_invalid", &message),
+    };
+    let direction = match parse_direction(params.direction) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let protocol = match parse_protocol(params.protocol) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let peer = match parse_peer(params.peer) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let exclude = match parse_exclude(params.exclude) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let port = match parse_port(params.port) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let peer_port = match parse_port(params.peer_port) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let traffic_role = match parse_traffic_role(params.traffic_role) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let instigated_by = match parse_instigated_by(params.instigated_by) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let initiated_direction = match parse_initiated_direction(params.initiated_direction) {
+        Ok(value) => value,
+        Err(message) => return bad_request("flow_query_invalid", message),
+    };
+    let filter = InternalFlowQuery {
+        host_id: params.host_id.filter(|value| !value.is_empty()),
+        rule_id: params.rule_id.filter(|value| !value.is_empty()),
+        peer,
+        direction,
+        protocol,
+        port,
+        peer_port,
+        exclude,
+        traffic_role,
+        instigated_by,
+        initiated_direction,
+        since,
+        until,
+    };
+    match state
+        .service
+        .list_internal_flows(
+            &principal,
+            &tenant,
+            &filter,
+            params.limit.unwrap_or(DEFAULT_QUERY_LIMIT),
+            params.cursor.as_deref(),
+        )
         .await
     {
         Ok(page) => Json(page).into_response(),
@@ -488,6 +659,41 @@ fn parse_port(raw: Option<String>) -> Result<Option<String>, &'static str> {
         }
         None => Ok(None),
     }
+}
+
+fn parse_closed_set(
+    raw: Option<String>,
+    allowed: &[&str],
+    message: &'static str,
+) -> Result<Option<String>, &'static str> {
+    match raw.filter(|value| !value.is_empty()) {
+        Some(value) if !allowed.contains(&value.as_str()) => Err(message),
+        other => Ok(other),
+    }
+}
+
+fn parse_traffic_role(raw: Option<String>) -> Result<Option<String>, &'static str> {
+    parse_closed_set(
+        raw,
+        &TRAFFIC_ROLES,
+        "traffic_role must be one of endpoint/forwarded/unknown",
+    )
+}
+
+fn parse_instigated_by(raw: Option<String>) -> Result<Option<String>, &'static str> {
+    parse_closed_set(
+        raw,
+        &INSTIGATED_BYS,
+        "instigated_by must be one of local/remote/unknown",
+    )
+}
+
+fn parse_initiated_direction(raw: Option<String>) -> Result<Option<String>, &'static str> {
+    parse_closed_set(
+        raw,
+        &INITIATED_DIRECTIONS,
+        "initiated_direction must be one of in/out/unknown",
+    )
 }
 
 /// 解析时间范围：缺省最近 1 小时，区间必须正向且不超过 31 天。
