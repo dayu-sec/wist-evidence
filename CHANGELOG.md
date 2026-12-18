@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## 0.10.0 · 2026-12-18
+
+### 新增
+
+- 证据 `kind` 新增 `agent_diagnose_report`（自检报告，`wist.selfcheck.agent/v1`）与
+  `watch_flow_report`（限时观测摘要，`wist.watchflow.report/v1`），保留期 30 天。
+- 写端口按报告头 `report_schema` 路由到对应 `kind` / 敏感度；调查报告的敏感度以
+  题面注册表为准（报告体声明仅作为旧题面兼容回退），并忽略报告体试图降档的声明。
+
+### 变更
+
+- 敏感度词表复用 `wist-contracts` 的 `InvestigationSensitivity`（单一真源）。
+- 依赖 `wist-contracts` 0.19 → **0.20**。
+
 ## 0.9.0 · 2026-12-17
 
 ### 新增（内网关注流会话：`wist.internal_flow/v1`，issue #68）

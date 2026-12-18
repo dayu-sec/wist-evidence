@@ -1794,6 +1794,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "jumo-derive"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c26f71c98babc48a349915af0aeeb5c4ac0747aebde4ee600fa9754b01a5ec1"
+dependencies = [
+ "jumo-derive-macros",
+]
+
+[[package]]
+name = "jumo-derive-macros"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e5f107acdd29a9e7e75070b895db080fd87cadbf8c1c1471499768a40c6b929"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3713,8 +3733,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "wist-contracts"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9de4abfc16ce11f651438155a39f3e9fd60dfe53f12c0b7a2cc7031f0a312feb"
+dependencies = [
+ "jumo-derive",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "wist-evidence"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3736,6 +3768,7 @@ dependencies = [
  "toml",
  "tower",
  "uuid",
+ "wist-contracts",
  "zstd",
 ]
 

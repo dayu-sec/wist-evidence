@@ -1,6 +1,6 @@
 [package]
 name = "wist-evidence"
-version = "0.9.0" #@gxl:set(version)
+version = "0.10.0" #@gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 authors = ["wist Dev Team"]
@@ -25,6 +25,8 @@ log = "0.4"
 # 配置里的 `${SEC_...}` 变量解析：与 center / gateway / gwlinkd 同口径。
 orion-sec = "0.7"
 orion-variate = "0.14"
+# 敏感度词表与题面注册表的单一真源（D3 / D6）。
+wist-contracts = "0.20"
 # 写探针要真打自己的写端点（HTTP），所以需要一个小 HTTP 客户端。
 # 不引 TLS 网关：探针只走本机回环的明文写端点。
 reqwest = { version = "0.13", default-features = false, features = ["json"] }

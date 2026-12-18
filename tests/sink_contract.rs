@@ -122,7 +122,11 @@ fn harness_with(
                 })
                 .collect::<BTreeMap<_, _>>(),
         )),
-        vec![Kind::InvestigationReport],
+        vec![
+            Kind::InvestigationReport,
+            Kind::AgentDiagnoseReport,
+            Kind::WatchFlowReport,
+        ],
         4 * 1024 * 1024,
     );
     if probe_enabled {
@@ -536,6 +540,99 @@ async fn list_hides_artifacts_above_the_caller_sensitivity() {
 
     let (_, visible) = list(&h.read, "c-001", "paths", "").await;
     assert_eq!(visible["artifacts"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn report_sensitivity_comes_from_the_topic_registry_not_the_body() {
+    let h = harness();
+    // accounts 题面在注册表里是 identities；报告体故意写成 metrics 也不能降档。
+    let content = json!({
+        "command": "investigate",
+        "topic": "accounts",
+        "report_schema": "wist.investigation.accounts/v1",
+        "sensitivity": "metrics",
+        "command_id": "cmd-accounts",
+        "summary": { "overall": "ok" },
+    })
+    .to_string();
+    let record = json!({
+        "cust_id": CUST,
+        "cmd_id": "cmd-accounts",
+        "subject": "agent-7f3",
+        "content": content,
+    });
+    let (status, body) = post_record(&h.sink, record).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for max in ["metrics", "paths", "commandlines"] {
+        let (_, page) = list(&h.read, "c-001", max, "").await;
+        assert_eq!(
+            page["artifacts"].as_array().unwrap().len(),
+            0,
+            "{max} 不应看到 identities 档: {page}"
+        );
+    }
+    let (_, visible) = list(&h.read, "c-001", "identities", "").await;
+    assert_eq!(
+        visible["artifacts"].as_array().unwrap().len(),
+        1,
+        "{visible}"
+    );
+}
+
+#[tokio::test]
+async fn self_check_and_watch_flow_reports_are_stored_with_their_own_kinds() {
+    let h = harness();
+    for (cmd_id, report_schema, expected_kind) in [
+        (
+            "cmd-selfcheck-1",
+            "wist.selfcheck.agent/v1",
+            Kind::AgentDiagnoseReport,
+        ),
+        (
+            "cmd-watchflow-1",
+            "wist.watchflow.report/v1",
+            Kind::WatchFlowReport,
+        ),
+    ] {
+        let content = json!({
+            "command": if expected_kind == Kind::AgentDiagnoseReport { "diagnose" } else { "watch_flow" },
+            "report_schema": report_schema,
+            "command_id": cmd_id,
+            "judged": expected_kind == Kind::AgentDiagnoseReport,
+            "findings": [],
+        })
+        .to_string();
+        let record = json!({
+            "cust_id": CUST,
+            "cmd_id": cmd_id,
+            "subject": "agent-7f3",
+            "content": content,
+        });
+        let (status, body) = post_record(&h.sink, record).await;
+        assert_eq!(status, StatusCode::OK, "{cmd_id}: {body}");
+        let row = h
+            .index
+            .all()
+            .into_iter()
+            .find(|row| row.command_id.as_deref() == Some(cmd_id))
+            .unwrap_or_else(|| panic!("missing row for {cmd_id}"));
+        assert_eq!(row.kind, expected_kind, "{cmd_id}");
+        assert_eq!(row.schema_id, report_schema, "{cmd_id}");
+        assert_eq!(row.sensitivity.as_str(), "paths", "{cmd_id}");
+    }
+    let (_, filtered) = list(&h.read, "c-001", "paths", "?kind=agent_diagnose_report").await;
+    assert_eq!(
+        filtered["artifacts"].as_array().unwrap().len(),
+        1,
+        "{filtered}"
+    );
+    let (_, filtered) = list(&h.read, "c-001", "paths", "?kind=watch_flow_report").await;
+    assert_eq!(
+        filtered["artifacts"].as_array().unwrap().len(),
+        1,
+        "{filtered}"
+    );
 }
 
 // ── objects.kind = file：默认部署形态的端到端契约 ─────────────────────────────

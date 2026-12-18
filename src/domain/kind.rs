@@ -16,6 +16,12 @@ pub enum Kind {
     InvestigationReport,
     /// 网关体检报告（gwlinkd 的 `wparse run diagnose`）。
     DiagnoseReport,
+    /// Agent 自检报告（自检通道 `command_kind=diagnose`，`wist.selfcheck.agent/v1`）。
+    ///
+    /// 与 `DiagnoseReport` 分开：后者是网关体检，这条是 agent 自身诊断（旧 `investigate topic=diagnose`）。
+    AgentDiagnoseReport,
+    /// 限时流量观测窗口结束摘要（`command_kind=watch_flow`，`wist.watchflow.report/v1`）。
+    WatchFlowReport,
     /// 命令执行日志 / 任务记录。
     CommandLog,
     /// `ActionPlan` 的原始输出。
@@ -35,6 +41,8 @@ impl Kind {
         match self {
             Self::InvestigationReport => "investigation_report",
             Self::DiagnoseReport => "diagnose_report",
+            Self::AgentDiagnoseReport => "agent_diagnose_report",
+            Self::WatchFlowReport => "watch_flow_report",
             Self::CommandLog => "command_log",
             Self::ActionOutput => "action_output",
             Self::UpgradePreflight => "upgrade_preflight",
@@ -48,6 +56,8 @@ impl Kind {
         Some(match value {
             "investigation_report" => Self::InvestigationReport,
             "diagnose_report" => Self::DiagnoseReport,
+            "agent_diagnose_report" => Self::AgentDiagnoseReport,
+            "watch_flow_report" => Self::WatchFlowReport,
             "command_log" => Self::CommandLog,
             "action_output" => Self::ActionOutput,
             "upgrade_preflight" => Self::UpgradePreflight,
@@ -69,53 +79,9 @@ impl Kind {
 }
 
 /// 正文的敏感度档。**有序**：`rank()` 越大越敏感。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Sensitivity {
-    Metrics,
-    Paths,
-    CommandLines,
-    Identities,
-    SecretMetadata,
-    SecurityPosture,
-}
-
-impl Sensitivity {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Metrics => "metrics",
-            Self::Paths => "paths",
-            Self::CommandLines => "commandlines",
-            Self::Identities => "identities",
-            Self::SecretMetadata => "secret_metadata",
-            Self::SecurityPosture => "security_posture",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value.trim().to_ascii_lowercase().as_str() {
-            "metrics" => Self::Metrics,
-            "paths" => Self::Paths,
-            "commandlines" | "command_lines" => Self::CommandLines,
-            "identities" => Self::Identities,
-            "secret_metadata" => Self::SecretMetadata,
-            "security_posture" => Self::SecurityPosture,
-            _ => return None,
-        })
-    }
-
-    /// 授权比较用的序。**这个顺序是契约**：调用方的 `max_sensitivity` 必须 ≥ 对象档位。
-    pub const fn rank(self) -> u8 {
-        match self {
-            Self::Metrics => 0,
-            Self::Paths => 1,
-            Self::CommandLines => 2,
-            Self::Identities => 3,
-            Self::SecretMetadata => 4,
-            Self::SecurityPosture => 5,
-        }
-    }
-}
+///
+/// 与调查题面注册表共用同一个类型（D3 单一真源）：不再在证据服务里维护第二份词表。
+pub use wist_contracts::investigation::InvestigationSensitivity as Sensitivity;
 
 /// 结论。只收闭集值；正文里的自由文本摘要不进索引（§5.1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +165,8 @@ impl RetentionClass {
                 Sensitivity::SecurityPosture => Self::R90d,
             },
             Kind::DiagnoseReport => Self::R30d,
+            Kind::AgentDiagnoseReport => Self::R30d,
+            Kind::WatchFlowReport => Self::R30d,
             Kind::CommandLog => Self::R30d,
             Kind::ActionOutput => Self::R90d,
             Kind::UpgradePreflight => Self::R30d,
@@ -234,6 +202,14 @@ mod tests {
             RetentionClass::resolve(Kind::DiagnoseReport, Sensitivity::Paths),
             Some(RetentionClass::R30d)
         );
+        assert_eq!(
+            RetentionClass::resolve(Kind::AgentDiagnoseReport, Sensitivity::Paths),
+            Some(RetentionClass::R30d)
+        );
+        assert_eq!(
+            RetentionClass::resolve(Kind::WatchFlowReport, Sensitivity::Paths),
+            Some(RetentionClass::R30d)
+        );
         // 派生物跟随来源，不能自行推导。
         assert_eq!(
             RetentionClass::resolve(Kind::Derived, Sensitivity::Paths),
@@ -246,6 +222,8 @@ mod tests {
         for kind in [
             Kind::InvestigationReport,
             Kind::DiagnoseReport,
+            Kind::AgentDiagnoseReport,
+            Kind::WatchFlowReport,
             Kind::CommandLog,
             Kind::ActionOutput,
             Kind::UpgradePreflight,

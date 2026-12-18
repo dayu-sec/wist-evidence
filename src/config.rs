@@ -346,7 +346,11 @@ fn default_sink_sensitivity() -> String {
     "paths".to_string()
 }
 fn default_allowed_kinds() -> Vec<String> {
-    vec![Kind::InvestigationReport.as_str().to_string()]
+    vec![
+        Kind::InvestigationReport.as_str().to_string(),
+        Kind::AgentDiagnoseReport.as_str().to_string(),
+        Kind::WatchFlowReport.as_str().to_string(),
+    ]
 }
 fn default_index_kind() -> String {
     "memory".to_string()
@@ -822,7 +826,14 @@ mod tests {
         // 没有「内存对象存储」这一档：默认就是本地目录，重启不丢。
         assert_eq!(cell.objects.kind, ObjectsKind::File);
         assert_eq!(cell.objects.dir.as_deref(), Some("data/objects"));
-        assert_eq!(config.sink.allowed_kinds, vec![Kind::InvestigationReport]);
+        assert_eq!(
+            config.sink.allowed_kinds,
+            vec![
+                Kind::InvestigationReport,
+                Kind::AgentDiagnoseReport,
+                Kind::WatchFlowReport
+            ]
+        );
         assert_eq!(config.sink.default_kind, Kind::InvestigationReport);
     }
 
