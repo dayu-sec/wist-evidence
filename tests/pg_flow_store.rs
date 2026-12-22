@@ -16,6 +16,7 @@
 
 #![cfg(feature = "pg")]
 
+use chrono::NaiveDate;
 use wist_evidence::domain::internal_flow::{
     InternalFlowQuery, InternalFlowRecordIn, RECORD_SCHEMA_INTERNAL_V1,
 };
@@ -886,4 +887,200 @@ async fn internal_flow_sessions_partition_store_and_filter() {
     assert_ne!(page1[0].first_seen, page2[0].first_seen);
     let stats = store.stats(&tenant).await.expect("stats");
     assert_eq!(stats.total, 4, "两次写入各累加 accepted（3 + 1）");
+}
+
+/// 保留清理的真机契约：按 UTC 天分区名解析，删 `<= cutoff_day` 的分区、保留更晚的分区。
+///
+/// 用 2001 年的日期避免碰到真机上的业务分区。
+#[tokio::test]
+#[ignore = "需要真 PG：设置 EVIDENCE_TEST_PG_URL"]
+async fn expired_flow_partitions_are_dropped_and_newer_ones_are_kept() {
+    let Some(url) = database_url() else {
+        eprintln!("skip: EVIDENCE_TEST_PG_URL not set");
+        return;
+    };
+    let index = wist_evidence::infra::PgIndex::connect(&url)
+        .await
+        .expect("connect");
+    index.migrate().await.expect("migrate");
+    let pool = index.pool().clone();
+    let store = PgFlowStore::from_pool(pool.clone());
+
+    let day = |month, day| NaiveDate::from_ymd_opt(2001, month, day).expect("date");
+    let ts = |date: NaiveDate| {
+        date.and_hms_opt(12, 0, 0)
+            .expect("time")
+            .and_utc()
+            .timestamp()
+    };
+    let old_day = day(1, 1);
+    let cutoff_day = day(1, 2);
+    let kept_day = day(1, 3);
+
+    let nic_record = |start: i64| {
+        let mut record = record(start, "443");
+        record.record_schema = RECORD_SCHEMA_NIC_V1.to_string();
+        record
+    };
+    store
+        .insert_batch(
+            "c-retention",
+            &[
+                record(ts(old_day), "443"),
+                record(ts(cutoff_day), "443"),
+                record(ts(kept_day), "443"),
+                nic_record(ts(old_day)),
+                nic_record(ts(cutoff_day)),
+                nic_record(ts(kept_day)),
+            ],
+        )
+        .await
+        .expect("insert flows");
+
+    let internal_record = |first_seen: i64| InternalFlowRecordIn {
+        record_schema: RECORD_SCHEMA_INTERNAL_V1.to_string(),
+        source: "host_ebpf".to_string(),
+        coverage: "host_partial".to_string(),
+        capture: "tc_egress".to_string(),
+        collector_instance_id: "agent-host-1".to_string(),
+        host_id: "host-1".to_string(),
+        host_name: None,
+        kernel: None,
+        ifname: "eth0".to_string(),
+        ifindex: 2,
+        if_mac: None,
+        local_addrs: Vec::new(),
+        rule_id: "internal-watch".to_string(),
+        traffic_role: "endpoint".to_string(),
+        instigated_by: "local".to_string(),
+        initiated_direction: "out".to_string(),
+        tcp_flags: Some("syn".to_string()),
+        direction: "out".to_string(),
+        protocol: "6".to_string(),
+        srcaddr: "10.0.0.1".to_string(),
+        dstaddr: "10.0.0.2".to_string(),
+        srcport: "50000".to_string(),
+        dstport: "22".to_string(),
+        icmp_type: None,
+        icmp_code: None,
+        first_seen,
+        last_seen: first_seen + 60,
+        packets: 1,
+        bytes: 60,
+        wire_bytes: None,
+        wire_bytes_source: "unavailable".to_string(),
+        skb_count: None,
+        gso_skb_count: None,
+        truncated: false,
+        dropped: 0,
+        partial: None,
+        partial_reason: None,
+    };
+    store
+        .insert_internal_batch(
+            "c-retention",
+            &[
+                internal_record(ts(old_day)),
+                internal_record(ts(cutoff_day)),
+                internal_record(ts(kept_day)),
+            ],
+        )
+        .await
+        .expect("insert internal");
+
+    let dropped = store
+        .purge_expired_partitions(cutoff_day)
+        .await
+        .expect("purge");
+    for expected in [
+        "flow_window_p20010101",
+        "flow_window_p20010102",
+        "flow_nic_window_p20010101",
+        "flow_nic_window_p20010102",
+        "internal_flow_session_p20010101",
+        "internal_flow_session_p20010102",
+    ] {
+        assert!(
+            dropped.iter().any(|name| name == expected),
+            "应当删除过期分区 {expected}，实际：{dropped:?}"
+        );
+    }
+    assert_eq!(dropped.len(), 6, "只删三张表各两个过期分区：{dropped:?}");
+    assert!(
+        !dropped.iter().any(|name| name.contains("20010103")),
+        "保留日期内的分区不能被删除：{dropped:?}"
+    );
+
+    for table in [
+        "flow_window_p20010101",
+        "flow_window_p20010102",
+        "flow_nic_window_p20010101",
+        "flow_nic_window_p20010102",
+        "internal_flow_session_p20010101",
+        "internal_flow_session_p20010102",
+    ] {
+        let kept: Option<String> = sqlx::query_scalar("select to_regclass($1)::text")
+            .bind(table)
+            .fetch_one(&pool)
+            .await
+            .expect("check dropped partition");
+        assert!(kept.is_none(), "过期分区 {table} 应当被删除");
+    }
+    for (table, expected) in [
+        ("flow_window_p20010103", 1_i64),
+        ("flow_nic_window_p20010103", 1_i64),
+        ("internal_flow_session_p20010103", 1_i64),
+    ] {
+        let kept: Option<String> = sqlx::query_scalar("select to_regclass($1)::text")
+            .bind(table)
+            .fetch_one(&pool)
+            .await
+            .expect("check kept partition");
+        assert!(kept.is_some(), "{table} 应当保留");
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table}")))
+                .fetch_one(&pool)
+                .await
+                .expect("count kept partition");
+        assert_eq!(count, expected, "{table} 应保留 {expected} 行");
+    }
+
+    // 删除后进程内的 known_partitions 缓存必须同步清理：延迟到达的同日数据能重建分区。
+    store
+        .insert_batch("c-retention", &[record(ts(old_day), "443")])
+        .await
+        .expect("re-insert old day should recreate partition");
+    let recreated: Option<String> =
+        sqlx::query_scalar("select to_regclass('flow_window_p20010101')::text")
+            .fetch_one(&pool)
+            .await
+            .expect("check recreated partition");
+    assert!(recreated.is_some(), "删除后再次写入同一天应重建分区");
+
+    // 重复执行幂等；重建的分区仍会被下一轮清理。
+    let again = store
+        .purge_expired_partitions(cutoff_day)
+        .await
+        .expect("purge again");
+    assert_eq!(
+        again,
+        vec!["flow_window_p20010101".to_string()],
+        "重复执行只删重建出来的过期分区"
+    );
+    let none = store
+        .purge_expired_partitions(day(1, 1))
+        .await
+        .expect("purge with earlier cutoff");
+    assert!(none.is_empty(), "没有过期分区时不应删除任何东西：{none:?}");
+    for table in [
+        "flow_window_p20010103",
+        "flow_nic_window_p20010103",
+        "internal_flow_session_p20010103",
+    ] {
+        let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "drop table if exists \"{table}\""
+        )))
+        .execute(&pool)
+        .await;
+    }
 }

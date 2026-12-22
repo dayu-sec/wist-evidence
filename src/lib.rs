@@ -8,6 +8,7 @@
 pub mod api;
 pub mod config;
 pub mod domain;
+pub mod flow_retention;
 pub mod infra;
 pub mod probe;
 pub mod service;

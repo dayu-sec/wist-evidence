@@ -26,6 +26,7 @@ pub struct Config {
     pub sink: SinkConfig,
     pub read: ReadConfig,
     pub probe: ProbeConfig,
+    pub flow: FlowConfig,
     /// 客户 id → 独立后端。**至少一条**：没有默认后端，未登记的客户会被拒绝。
     pub cells: Vec<CellConfig>,
 }
@@ -51,6 +52,17 @@ pub struct ProbeConfig {
     pub retention_hours: u64,
     /// 覆盖探针要打的写端点 URL；默认由 `sink.listen_addr` 推回环地址。
     pub url: Option<String>,
+}
+
+/// 流记录（`flow_window` / `flow_nic_window` / `internal_flow_session`）的保留策略。
+///
+/// 三张表都按 UTC 天分区；超过保留期的历史分区在启动时和定时作业中 `DROP TABLE`，
+/// 不做行级 delete（百万级表上会拖垮 vacuum）。`retention_days = 7` 表示保留
+/// 今天及之前 6 天，更早的分区会被删除。
+#[derive(Debug, Clone)]
+pub struct FlowConfig {
+    pub retention_days: u64,
+    pub purge_interval_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +191,8 @@ struct RawConfig {
     read: RawRead,
     #[serde(default)]
     probe: RawProbe,
+    #[serde(default)]
+    flow: RawFlow,
     /// 客户路由表（`[[storage.cell]]`）。**必填且至少一条**。
     #[serde(default)]
     storage: RawStorage,
@@ -266,6 +280,23 @@ impl Default for RawIndex {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawFlow {
+    #[serde(default = "default_flow_retention_days")]
+    retention_days: u64,
+    #[serde(default = "default_flow_purge_interval")]
+    purge_interval_secs: u64,
+}
+
+impl Default for RawFlow {
+    fn default() -> Self {
+        Self {
+            retention_days: default_flow_retention_days(),
+            purge_interval_secs: default_flow_purge_interval(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct RawProbe {
     #[serde(default)]
     enabled: bool,
@@ -293,6 +324,12 @@ fn default_probe_interval() -> u64 {
 }
 fn default_probe_retention() -> u64 {
     24
+}
+fn default_flow_retention_days() -> u64 {
+    30
+}
+fn default_flow_purge_interval() -> u64 {
+    3600
 }
 
 #[derive(Debug, Deserialize)]
@@ -528,6 +565,13 @@ impl RawConfig {
                 bail!("probe.retention_hours must be > 0 when probe.enabled");
             }
         }
+        if self.flow.retention_days == 0 {
+            // 0 会让清理删掉当天分区，正在写入的数据直接丢。
+            bail!("flow.retention_days must be > 0");
+        }
+        if self.flow.purge_interval_secs == 0 {
+            bail!("flow.purge_interval_secs must be > 0");
+        }
 
         Ok(Config {
             sink: SinkConfig {
@@ -552,6 +596,10 @@ impl RawConfig {
                 interval_secs: self.probe.interval_secs,
                 retention_hours: self.probe.retention_hours,
                 url: probe_url,
+            },
+            flow: FlowConfig {
+                retention_days: self.flow.retention_days,
+                purge_interval_secs: self.flow.purge_interval_secs,
             },
             cells,
         })
@@ -643,6 +691,57 @@ mod tests {
         assert!(!config.probe.enabled, "probe must be opt-in");
         assert_eq!(config.probe.interval_secs, 300);
         assert_eq!(config.probe.retention_hours, 24);
+    }
+
+    #[test]
+    fn flow_retention_defaults_to_design_30_days_and_hourly_purge() {
+        let config = parse(MIN_CELL).expect("minimal config");
+        assert_eq!(config.flow.retention_days, 30);
+        assert_eq!(config.flow.purge_interval_secs, 3600);
+    }
+
+    #[test]
+    fn flow_retention_is_configurable() {
+        let config = parse(&format!(
+            r#"
+            {MIN_CELL}
+            [flow]
+            retention_days = 7
+            purge_interval_secs = 600
+            "#
+        ))
+        .expect("flow retention override");
+        assert_eq!(config.flow.retention_days, 7);
+        assert_eq!(config.flow.purge_interval_secs, 600);
+    }
+
+    #[test]
+    fn flow_retention_rejects_zero_days() {
+        let error = parse(&format!(
+            r#"
+            {MIN_CELL}
+            [flow]
+            retention_days = 0
+            "#
+        ))
+        .expect_err("zero retention days must fail");
+        assert!(error.to_string().contains("flow.retention_days"), "{error}");
+    }
+
+    #[test]
+    fn flow_retention_rejects_zero_purge_interval() {
+        let error = parse(&format!(
+            r#"
+            {MIN_CELL}
+            [flow]
+            purge_interval_secs = 0
+            "#
+        ))
+        .expect_err("zero purge interval must fail");
+        assert!(
+            error.to_string().contains("flow.purge_interval_secs"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::Context;
 use wist_evidence::api::{self, ReadState, SinkState};
 use wist_evidence::config::{Config, IndexKind, ObjectsKind};
+use wist_evidence::flow_retention::FlowRetentionRunner;
 use wist_evidence::infra::FileObjectStore;
 use wist_evidence::infra::FlowStore;
 use wist_evidence::infra::Index;
@@ -57,7 +58,7 @@ async fn main() -> anyhow::Result<()> {
     let read_app = api::read_router(read_state);
 
     log::info!(
-        "wist-evidence starting: sink={} read={} cells={} kinds={:?} probe={}",
+        "wist-evidence starting: sink={} read={} cells={} kinds={:?} probe={} flow_retention={}d/every {}s",
         config.sink.listen_addr,
         config.read.listen_addr,
         config.cells.len(),
@@ -69,7 +70,9 @@ async fn main() -> anyhow::Result<()> {
             )
         } else {
             "off".to_string()
-        }
+        },
+        config.flow.retention_days,
+        config.flow.purge_interval_secs
     );
     // 没有默认后端：启动时把客户清单和各自的后端类型摆出来，现场核对“这个 cust_id 登记没”。
     for cell in &config.cells {
@@ -106,6 +109,17 @@ async fn main() -> anyhow::Result<()> {
             .with_graceful_shutdown(shutdown_signal())
             .await
     });
+
+    // 流记录分区保留：启动后立即扫一遍，之后按 `flow.purge_interval_secs` 定时清理。
+    // 放在监听之后启动：清理失败只记日志，不影响服务提供读写。
+    tokio::spawn(
+        FlowRetentionRunner::new(
+            service.clone(),
+            config.flow.retention_days,
+            Duration::from_secs(config.flow.purge_interval_secs),
+        )
+        .run(),
+    );
 
     // 探针必须在两张监听都起来之后再启动：第一拍是立即执行的，抢跑只会记一次假失败。
     if config.probe.enabled {

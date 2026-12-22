@@ -18,6 +18,15 @@ default_sensitivity = "paths"
 
 # 认证：写入端点不校验（内网可信）；P1 换成 HTTPS 双向认证。
 
+# ── 流记录保留：按 UTC 天分区，过期分区整表 DROP ─────────────────────────
+#
+# 覆盖 `flow_window` / `flow_nic_window` / `internal_flow_session`。
+# 启动时立即清理一次，之后每 `purge_interval_secs` 清理；`retention_days = 7`
+# 表示保留今天及之前 6 天（UTC）。0 非法，启动时拒绝。
+[flow]
+retention_days = 30
+# purge_interval_secs = 3600
+
 # ── 读面：内部服务（mTLS + scope；P0 由 TLS 终结层注入身份头）────────────────
 [read]
 listen_addr = "127.0.0.1:19174"

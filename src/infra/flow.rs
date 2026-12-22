@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::domain::flow::{
     FlowAggregatePage, FlowAggregateQuery, FlowBucketRow, FlowCoverage, FlowEdgeRow, FlowPeerRow,
@@ -85,6 +85,16 @@ pub trait FlowStore: Send + Sync {
 
     /// 累计写入条数 + 最后一次入库时间（看板用）。PG 实现 O(1)，不扫分区表。
     async fn stats(&self, tenant_id: &str) -> Result<FlowStoreStats, FlowError>;
+
+    /// 删除所有分区日期 `<= cutoff_day` 的历史流记录分区，返回被删除的分区表名。
+    ///
+    /// 分区按 UTC 天命名（`flow_window_pYYYYMMDD` / `flow_nic_window_pYYYYMMDD` /
+    /// `internal_flow_session_pYYYYMMDD`）。只删完整过期的历史分区，不碰当天与未来。
+    /// 内存实现按同样的日期口径清掉记录并返回空列表（它没有物理分区）。
+    async fn purge_expired_partitions(
+        &self,
+        cutoff_day: NaiveDate,
+    ) -> Result<Vec<String>, FlowError>;
 
     /// 时间倒序查询（`cursor` 是**不透明**字符串，P0 实现成十进制 offset）。
     async fn query(
@@ -178,6 +188,33 @@ fn peer_port_matches(record: &FlowRecordIn, port: &str) -> bool {
 fn timestamp_or_epoch(seconds: i64) -> DateTime<Utc> {
     DateTime::<Utc>::from_timestamp(seconds, 0)
         .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"))
+}
+
+/// 窗口起点所在 UTC 日（分区粒度）。与分区 DDL 的 `day` 同口径。
+fn utc_day(timestamp: i64) -> NaiveDate {
+    timestamp_or_epoch(timestamp).date_naive()
+}
+
+/// 从分区表名解析 UTC 日期：`<parent>_pYYYYMMDD`。
+///
+/// 只认「父表名 + `_p` + 8 位数字」的严格形状：清理作业直接拼 `DROP TABLE`，
+/// 不能让任何非分区表被误删。
+fn partition_day_for_name(parent: &str, relname: &str) -> Option<NaiveDate> {
+    let suffix = relname.strip_prefix(parent)?.strip_prefix("_p")?;
+    if suffix.len() != 8 || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    NaiveDate::parse_from_str(suffix, "%Y%m%d").ok()
+}
+
+/// 三张按天分区的流表；只允许这三张父表的分区被保留作业删除。
+const FLOW_PARTITIONED_TABLES: [&str; 3] =
+    ["flow_window", "flow_nic_window", "internal_flow_session"];
+
+fn static_partition_parent(parent: &str) -> Option<&'static str> {
+    FLOW_PARTITIONED_TABLES
+        .into_iter()
+        .find(|table| *table == parent)
 }
 
 /// 来源字段筛选：`None` 不过滤；缺失（v1 历史行）归 `unknown`。
@@ -336,6 +373,21 @@ impl FlowStore for MemoryFlowStore {
             accepted,
             partitions: 0,
         })
+    }
+
+    async fn purge_expired_partitions(
+        &self,
+        cutoff_day: NaiveDate,
+    ) -> Result<Vec<String>, FlowError> {
+        self.rows
+            .lock()
+            .expect("flow store poisoned")
+            .retain(|_, record| utc_day(record.start) > cutoff_day);
+        self.internal_rows
+            .lock()
+            .expect("internal flow store poisoned")
+            .retain(|_, record| utc_day(record.first_seen) > cutoff_day);
+        Ok(Vec::new())
     }
 
     async fn stats(&self, tenant_id: &str) -> Result<FlowStoreStats, FlowError> {
@@ -877,8 +929,8 @@ mod pg {
     use crate::domain::internal_flow::{InternalFlowQuery, InternalFlowRecordIn, InternalFlowRow};
 
     use super::{
-        FlowError, FlowStore, FlowStoreStats, FlowWriteOutcome, reject_unknown_internal_schemas,
-        reject_unknown_schemas,
+        FlowError, FlowStore, FlowStoreStats, FlowWriteOutcome, partition_day_for_name,
+        reject_unknown_internal_schemas, reject_unknown_schemas, static_partition_parent, utc_day,
     };
 
     #[derive(Debug)]
@@ -1043,9 +1095,7 @@ mod pg {
 
         /// 窗口起点所在的 UTC 日期（分区粒度）。
         fn partition_day(timestamp: i64) -> NaiveDate {
-            DateTime::<Utc>::from_timestamp(timestamp, 0)
-                .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"))
-                .date_naive()
+            utc_day(timestamp)
         }
 
         /// 确保某张表某天的分区存在。并发撞 `42P07`（duplicate_table）视为成功。
@@ -1859,6 +1909,78 @@ mod pg {
             })
         }
 
+        async fn purge_expired_partitions(
+            &self,
+            cutoff_day: NaiveDate,
+        ) -> Result<Vec<String>, FlowError> {
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "select c.relname, p.relname \
+                 from pg_inherits i \
+                 join pg_class c on c.oid = i.inhrelid \
+                 join pg_class p on p.oid = i.inhparent \
+                 where p.oid in ( \
+                   to_regclass('flow_window')::oid, \
+                   to_regclass('flow_nic_window')::oid, \
+                   to_regclass('internal_flow_session')::oid \
+                 ) \
+                 order by c.relname",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| FlowError::Backend(format!("list flow partitions: {err}")))?;
+
+            let mut expired: Vec<(String, &'static str, NaiveDate)> = Vec::new();
+            for (relname, parent) in rows {
+                let Some(table) = static_partition_parent(&parent) else {
+                    continue;
+                };
+                let Some(day) = partition_day_for_name(table, &relname) else {
+                    log::warn!("flow_retention_skipped_unrecognized_partition relname={relname}");
+                    continue;
+                };
+                if day <= cutoff_day {
+                    expired.push((relname, table, day));
+                }
+            }
+            expired.sort_by(|left, right| left.2.cmp(&right.2).then_with(|| left.0.cmp(&right.0)));
+
+            let mut dropped = Vec::with_capacity(expired.len());
+            let mut errors = Vec::new();
+            for (relname, table, day) in expired {
+                // `relname` 已由 partition_day_for_name 校验为「已知父表 + _p + 8 位数字」，
+                // 不含引号或分号；仍用双引号包起来，避免大小写 / 保留字意外。
+                let ddl = format!("drop table if exists \"{relname}\"");
+                match sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
+                    .execute(&self.pool)
+                    .await
+                {
+                    Ok(_) => {
+                        self.known_partitions
+                            .lock()
+                            .expect("partition set poisoned")
+                            .remove(&(table, day));
+                        log::info!(
+                            "flow_retention_dropped_partition table={relname} day={}",
+                            day.format("%Y-%m-%d")
+                        );
+                        dropped.push(relname);
+                    }
+                    Err(err) => {
+                        log::warn!("flow_retention_drop_failed table={relname}: {err}");
+                        errors.push(format!("{relname}: {err}"));
+                    }
+                }
+            }
+            if errors.is_empty() {
+                Ok(dropped)
+            } else {
+                Err(FlowError::Backend(format!(
+                    "drop expired flow partitions failed: {}",
+                    errors.join("; ")
+                )))
+            }
+        }
+
         async fn stats(&self, tenant_id: &str) -> Result<FlowStoreStats, FlowError> {
             // 计数在写入路径累加并落在小表里，这里只按主键取一行（O(1)）。
             let row: Option<(i64, Option<DateTime<Utc>>)> =
@@ -2100,5 +2222,70 @@ mod tests {
         let mut bad = internal_record(1_789_470_180);
         bad.record_schema = "wist.internal_flow/v9".to_string();
         assert!(store.insert_internal_batch("c-001", &[bad]).await.is_err());
+    }
+
+    fn utc_ts(year: i32, month: u32, day: u32) -> i64 {
+        NaiveDate::from_ymd_opt(year, month, day)
+            .expect("valid date")
+            .and_hms_opt(12, 0, 0)
+            .expect("valid time")
+            .and_utc()
+            .timestamp()
+    }
+
+    #[test]
+    fn partition_names_parse_only_strict_dated_partitions() {
+        let expected = NaiveDate::from_ymd_opt(2026, 12, 15).expect("date");
+        assert_eq!(
+            partition_day_for_name("flow_window", "flow_window_p20261215"),
+            Some(expected)
+        );
+        assert_eq!(
+            partition_day_for_name("flow_window", "flow_nic_window_p20261215"),
+            None,
+            "父表不匹配的分区不能解析"
+        );
+        assert_eq!(
+            partition_day_for_name("flow_window", "flow_window_p20261332"),
+            None,
+            "非法日期必须拒绝"
+        );
+        assert_eq!(
+            partition_day_for_name("flow_window", "flow_window_p2026121"),
+            None,
+            "日期段必须恰好 8 位"
+        );
+        assert_eq!(
+            partition_day_for_name("flow_window", "flow_window_p20261215x"),
+            None,
+            "尾部多余字符必须拒绝"
+        );
+        assert_eq!(partition_day_for_name("flow_window", "flow_window"), None);
+    }
+
+    #[tokio::test]
+    async fn memory_purge_removes_records_on_or_before_the_cutoff_day() {
+        let store = MemoryFlowStore::new();
+        let old_day = utc_ts(2026, 12, 15);
+        let kept_day = utc_ts(2026, 12, 16);
+        store
+            .insert_batch("c-001", &[record(old_day, "443"), record(kept_day, "443")])
+            .await
+            .unwrap();
+        store
+            .insert_internal_batch("c-001", &[internal_record(old_day)])
+            .await
+            .unwrap();
+
+        let cutoff = NaiveDate::from_ymd_opt(2026, 12, 15).expect("cutoff");
+        assert!(
+            store
+                .purge_expired_partitions(cutoff)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let stats = store.stats("c-001").await.unwrap();
+        assert_eq!(stats.total, 1, "cutoff 当天及更早的记录应被清掉");
     }
 }

@@ -21,6 +21,7 @@
 | `GET /internal/evidence/{id}/content` 代理读正文 | ✅ |
 | `GET /healthz` 部署自述（`objects.kind` + 客户 cell 清单） | ✅ |
 | PG 索引 / S3(COS) 对象 | ✅ 代码就绪（`pg` / `s3` feature），**未接真机** |
+| 流记录分区保留清理（`[flow] retention_days`，启动 + 定时 DROP 过期分区） | ✅ |
 | 清理作业、删除凭证、对账、索引重建、前缀级 STS、每客户 CMK | ⬜ P1+ |
 
 > 读端点的 `{id}` 可以是**调查命令 id**（`cmd_id`）——发起调查的人手里只有这个；
@@ -90,6 +91,10 @@ POST /internal/flows
 - 表：`flow_window`，按 `window_start` **天分区**，分区由写入端按需创建（`flow_window_pYYYYMMDD`）；
   `wist.internal_flow/v1` 落 `internal_flow_session`，按 `first_seen` 天分区
   （`internal_flow_session_pYYYYMMDD`）；
+- 保留：`[flow] retention_days`（默认 **30** 天，按 UTC 天）在启动时与每
+  `purge_interval_secs`（默认 3600 秒）清理过期分区（`DROP TABLE`）；覆盖
+  `flow_window` / `flow_nic_window` / `internal_flow_session`。`retention_days = 7`
+  表示保留今天及之前 6 天；`0` 非法（启动拒绝）；
 - 幂等：唯一键 = 11 段业务键 + `plane` + `tenant_id`，`on conflict do update`（**覆盖**，不累加）；
 - 限：单次 ≤ 4096 条 / body ≤ 4 MiB（超了就整批 400，**不截断**）；
 - 错误：字段不合法 / 客户未登记 / 批量超限 → 400 + `failures[]`；后端错 → 502（细节只进日志）。
